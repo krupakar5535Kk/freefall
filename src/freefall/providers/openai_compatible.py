@@ -3,16 +3,20 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import base64
+import io
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
-from ..commands import model_space
+from ..commands import model_box_format, model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 OLLAMA_PORT = 11434
+OLLAMA_IMAGE_MAX_EDGE = 960
+OLLAMA_IMAGE_QUALITY = 85
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
 # ("none" turns thinking off; GPT-OSS maps it to "low"); the native /api/chat
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
@@ -20,13 +24,47 @@ OLLAMA_PORT = 11434
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
 
-def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
+def _frame_data_url(frame: Frame, *, max_edge: int | None = None, jpeg_quality: int = 70) -> str:
+    """Return a JPEG data URL, downscaling/re-encoding when configured (local Ollama)."""
+    if max_edge is None or not frame.jpeg:
+        return frame.data_url()
+    try:
+        from PIL import Image, UnidentifiedImageError
+
+        from ..capture.gate import downscale, encode_jpeg
+
+        with Image.open(io.BytesIO(frame.jpeg)) as img:
+            img.load()
+            resized = downscale(img, max_edge)
+            jpeg = encode_jpeg(resized, quality=jpeg_quality)
+        return f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
+    except (OSError, UnidentifiedImageError, ValueError):
+        return frame.data_url()
+
+
+def build_payload(
+    model: str,
+    messages: list[Message],
+    images: Sequence[Frame],
+    max_tokens: int,
+    *,
+    image_max_edge: int | None = None,
+    image_jpeg_quality: int = 70,
+) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
     if images:
         if not out or out[-1]["role"] != "user":
             out.append({"role": "user", "content": ""})
         text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
+        parts: list[dict] = [
+            {
+                "type": "image_url",
+                "image_url": {
+                    "url": _frame_data_url(f, max_edge=image_max_edge, jpeg_quality=image_jpeg_quality),
+                },
+            }
+            for f in images
+        ]
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
@@ -53,6 +91,11 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        read_timeout: float | None = None,
+        box_format: str = "xywh",
+        compact_guide: bool = False,
+        image_max_edge: int | None = None,
+        image_jpeg_quality: int = 70,
     ):
         if vendor:
             self.vendor = vendor
@@ -66,8 +109,13 @@ class OpenAICompatibleProvider:
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
+        self.read_timeout = read_timeout
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        self.box_format = box_format
+        self.compact_guide = compact_guide
+        self.image_max_edge = image_max_edge
+        self.image_jpeg_quality = image_jpeg_quality
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -76,7 +124,14 @@ class OpenAICompatibleProvider:
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
-        p = build_payload(self.model, messages, images, max_tokens)
+        p = build_payload(
+            self.model,
+            messages,
+            images,
+            max_tokens,
+            image_max_edge=self.image_max_edge,
+            image_jpeg_quality=self.image_jpeg_quality,
+        )
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -100,6 +155,7 @@ class OpenAICompatibleProvider:
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
+            timeout=self.read_timeout,
         ):
             if "error" in ev:
                 err = ev["error"]
@@ -131,7 +187,17 @@ def is_ollama(vendor: str, base_url: str) -> bool:
 def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompatibleProvider:
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
-    think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
+    ollama = is_ollama(vendor, base_url)
+    try:
+        loopback_compat = vendor in ("lmstudio", "vllm") and _is_loopback(urlsplit(base_url).hostname)
+    except ValueError:
+        loopback_compat = False
+    is_local = ollama or loopback_compat
+    think_off = ollama and not config.ollama_think(model)
+    read_timeout = None
+    if is_local:
+        deadline = config.deadline_for(f"{vendor}:{model}")
+        read_timeout = min(float(config.local_timeout_s), float(deadline)) if deadline > 0 else float(config.local_timeout_s)
     return OpenAICompatibleProvider(
         model,
         config.api_key(key_vendor),
@@ -139,4 +205,9 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
         vendor=vendor,
         think_off=think_off,
         reasoning_effort=config.reasoning_effort,
+        read_timeout=read_timeout,
+        box_format=model_box_format(model) if is_local else "xywh",
+        compact_guide=is_local,
+        image_max_edge=OLLAMA_IMAGE_MAX_EDGE if ollama else None,
+        image_jpeg_quality=OLLAMA_IMAGE_QUALITY if ollama else 70,
     )

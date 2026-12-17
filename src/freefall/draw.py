@@ -284,13 +284,55 @@ def _options(verb: str, opts: list[str]) -> dict[str, Any] | Bad:
     return out
 
 
-def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds, size, elements, command_cls):
+BOX_FORMATS = ("xywh", "xyxy")
+
+
+def _strip_trailing_answer_done(
+    verb: str,
+    quoted_text: bool,
+    opt_toks: list[str],
+) -> tuple[list[str], bool]:
+    """Strip one trailing standalone `done` token after a quoted `answer`."""
+    if verb == "answer" and quoted_text and opt_toks and opt_toks[-1].lower() == "done":
+        return opt_toks[:-1], True
+    return opt_toks, False
+
+
+def edges_to_rect(x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int] | Bad:
+    """Convert bounding-box edges (x1, y1, x2, y2) to (x, y, w, h).
+
+    Width = x2 - x1 and Height = y2 - y1. Non-positive widths or heights are rejected.
+    """
+    bw, bh = x2 - x1, y2 - y1
+    if bw <= 0 or bh <= 0:
+        return Bad(f"box edges {x1},{y1},{x2},{y2} give non-positive size {bw}x{bh}")
+    return x1, y1, bw, bh
+
+
+def parse(
+    verb: str,
+    verb_word: str,
+    rest: str,
+    raw: str,
+    index: int,
+    in_bounds,
+    size,
+    elements,
+    command_cls,
+    *,
+    box_format: str = "xywh",
+):
     """One draw line, or None for prose ("Label the field", "Step 1: open it").
 
     `in_bounds(x, y)`: the point is inside the screenshot. `size`: (width,
     height) or (None, None). Returns a Command, a Rejected or None.
+    `box_format`: "xywh" (default X Y W H) or explicit "xyxy" (X1 Y1 X2 Y2 edges
+    for box, highlight and ellipse).
     """
     from .commands import Rejected
+
+    if box_format not in BOX_FORMATS:
+        raise ValueError(f"unknown box format {box_format!r}; use one of {BOX_FORMATS}")
 
     prose_ok = verb_word[:1].isupper()
 
@@ -313,7 +355,8 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
         or _quoted(first)
         or (verb == "erase" and first.startswith("@"))
     )
-    if verb == "answer" and toks and not starts and not prose_ok:
+    unquoted_answer = verb == "answer" and bool(toks) and not starts and not prose_ok
+    if unquoted_answer:
         # `answer The menu is at the top` (lowercase verb): the rest is the text.
         body = rest.lstrip(":").strip().replace('"', '\\"')
         toks, starts = ['"' + body + '"'], True
@@ -341,14 +384,17 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
             nums.append(v)
             i += 1
     text = None
+    quoted_text = False
     if i < len(toks) and _quoted(toks[i]):
         text = _text(toks[i], verb)
         if isinstance(text, Bad):
             return bad(text.reason)
         if verb not in LABELED | NEEDS_TEXT:
             return bad(f"{verb} takes no text")
+        quoted_text = not unquoted_answer
         i += 1
-    opts = _options(verb, toks[i:])
+    opt_toks, trailing_done = _strip_trailing_answer_done(verb, quoted_text, toks[i:])
+    opts = _options(verb, opt_toks)
     if isinstance(opts, Bad):
         return bad(opts.reason)
     if verb in NEEDS_TEXT and text is None:
@@ -390,7 +436,13 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
             if n not in (0, 2):
                 return bad(_NEEDS["answer"])
         if verb in ("box", "highlight", "ellipse") or verb == "erase" and n == 4:
-            x, y, bw, bh = nums
+            if box_format == "xyxy" and verb in ("box", "highlight", "ellipse"):
+                rect = edges_to_rect(*nums)
+                if isinstance(rect, Bad):
+                    return bad(rect.reason)
+                x, y, bw, bh = rect
+            else:
+                x, y, bw, bh = nums
             if not inside(x, y):
                 return bad(f"{verb} corner {x},{y} outside screenshot")
             if bw <= 0 or bh <= 0:
@@ -442,6 +494,7 @@ def parse(verb: str, verb_word: str, rest: str, raw: str, index: int, in_bounds,
     cmd.raw = format_line(cmd)
     if cmd.raw != raw:
         cmd.source = raw
+    cmd._trailing_done = trailing_done
     return cmd
 
 
@@ -532,6 +585,7 @@ def to_frame(cmd, width: int, height: int):
         a["moves"] = moves
     out = Command(cmd.verb, a, cmd.raw, cmd.index, source=cmd.source or cmd.raw)
     out.raw = format_line(out)
+    out._trailing_done = cmd._trailing_done
     return out
 
 

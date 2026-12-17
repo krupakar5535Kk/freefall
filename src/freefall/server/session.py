@@ -830,7 +830,7 @@ class Session:
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),
-                max_seconds=cfg.max_seconds,
+                max_seconds=cfg.deadline_for(provider or cfg.provider),
                 max_tokens=cfg.max_tokens,
                 frames_per_turn=cfg.frames_per_turn,
                 app_response_timeout_s=cfg.app_response_timeout_s,
@@ -981,10 +981,12 @@ class Session:
 
     async def plan(self, b, t, routine=None):
         candidate = None
+        provider_spec = getattr(getattr(b, "provider", None), "name", "") or self.cfg.provider
+        deadline = self.cfg.deadline_for(provider_spec)
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(deadline):
                 await self.fresh()
                 self.planning = b
                 try:

@@ -168,6 +168,25 @@ def check_base_url(vendor: str, url: str) -> None:
 # The repeat detector and Esc twice still stop a run that goes nowhere.
 DEFAULT_MAX_TURNS = 6
 DRIVE_MAX_TURNS = 10
+DEFAULT_MAX_SECONDS = 120.0
+LOCAL_READ_TIMEOUT_S = 180.0
+LOCAL_MAX_SECONDS = 240.0
+
+
+def is_local_provider(spec: str, config: "Config | None" = None) -> bool:
+    """True when `spec` talks to a local/loopback model server (Ollama, LM Studio, vLLM)."""
+    vendor, _ = split_spec(spec)
+    if vendor == "ollama":
+        return True
+    if vendor not in ("lmstudio", "vllm", "openai-compatible"):
+        return False
+    url = config.base_url_unchecked(vendor) if config is not None else DEFAULT_BASE_URLS.get(vendor, "")
+    if not url:
+        return False
+    try:
+        return _is_loopback(urlsplit(url).hostname)
+    except ValueError:
+        return False
 
 
 @dataclass
@@ -191,7 +210,9 @@ class Config:
     # run), DEFAULT_MAX_TURNS otherwise. Any other value, from the config
     # file, FREEFALL_MAX_TURNS or --max-turns, is used in every mode.
     max_turns: int = 0
-    max_seconds: float = 120.0
+    max_seconds: float = DEFAULT_MAX_SECONDS
+    local_timeout_s: float = LOCAL_READ_TIMEOUT_S
+    local_max_seconds: float = LOCAL_MAX_SECONDS
     max_tokens: int = 600
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
@@ -323,6 +344,19 @@ class Config:
         if self.max_turns > 0:
             return self.max_turns
         return DRIVE_MAX_TURNS if mode == "drive" else DEFAULT_MAX_TURNS
+
+    def deadline_for(self, provider_spec: str = "") -> float:
+        """Effective task deadline in seconds.
+
+        Explicit non-default `max_seconds` always wins (including tests with 0).
+        Local/Ollama runs on default settings expand to `local_max_seconds` so
+        CPU cold loads and single-turn Guide prefill fit inside HTTP read timeout.
+        """
+        if self.max_seconds != DEFAULT_MAX_SECONDS:
+            return self.max_seconds
+        if provider_spec and is_local_provider(provider_spec, self):
+            return max(self.max_seconds, self.local_max_seconds, self.local_timeout_s)
+        return self.max_seconds
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
@@ -491,6 +525,10 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if cfg.local_timeout_s <= 0 or not math.isfinite(cfg.local_timeout_s):
+        raise ConfigError("local_timeout_s must be positive (check FREEFALL_LOCAL_TIMEOUT_S or the config file)")
+    if cfg.local_max_seconds <= 0 or not math.isfinite(cfg.local_max_seconds):
+        raise ConfigError("local_max_seconds must be positive (check FREEFALL_LOCAL_MAX_SECONDS or the config file)")
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

@@ -201,6 +201,8 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    # Intra-parser flag set when a quoted `answer` line carried a trailing `done`.
+    _trailing_done: bool = field(default=False, init=False, repr=False, compare=False)
 
     def summary(self) -> str:
         return self.raw
@@ -355,7 +357,13 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
 
 def parse_line(
-    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements=None
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    box_format: str = "xywh",
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
@@ -412,7 +420,18 @@ def parse_line(
         return Command("point_at", {"x": xy[0], "y": xy[1], "label": label}, raw, index)
 
     if verb in INK_VERBS:
-        return draw.parse(verb, verb_word, rest, raw, index, in_bounds, (width, height), elements, Command)
+        return draw.parse(
+            verb,
+            verb_word,
+            rest,
+            raw,
+            index,
+            in_bounds,
+            (width, height),
+            elements,
+            Command,
+            box_format=box_format,
+        )
 
     if verb in STRING_VERBS:
         quoted = len(rest) >= 2 and rest[0] in "\"'" and rest[-1] == rest[0]
@@ -632,6 +651,9 @@ class LineParser:
 
     `width`/`height` are the frame's pixel size. With `space="norm1000"` the
     model's numbers are read on a 0-1000 grid and converted to that size.
+    With `guide=True`, multiline `answer` explanations (quoted across newlines
+    or unquoted markdown/numbered lines) accumulate into one answer card until
+    the next command line or flush().
     """
 
     width: int | None = None
@@ -642,10 +664,16 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    guide: bool = False
+    box_format: str = "xywh"
+    _answer_lines: list[str] | None = field(default=None, init=False, repr=False)
+    _answer_quote_lines: list[str] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
             raise ValueError(f"unknown coordinate space {self.space!r}; use one of {COORDINATE_SPACES}")
+        if self.box_format not in draw.BOX_FORMATS:
+            raise ValueError(f"unknown box format {self.box_format!r}; use one of {draw.BOX_FORMATS}")
         if self.space == NORM1000 and not (self.width and self.height and self.width > 0 and self.height > 0):
             # Without the frame size, grid points cannot be converted and
             # would reach the client as if they were pixels.
@@ -660,8 +688,111 @@ class LineParser:
         return out
 
     def flush(self) -> list[Parsed]:
-        line, self.buffer = self.buffer, ""
-        return self._line(line) if line.strip() else []
+        out: list[Parsed] = []
+        if self.buffer.strip():
+            line, self.buffer = self.buffer, ""
+            out.extend(self._line(line))
+        else:
+            self.buffer = ""
+        out.extend(self._flush_answer())
+        return out
+
+    def _parse_single(self, line: str) -> Parsed | None:
+        if self.space == NORM1000:
+            # Validate on the grid (0..1000 inclusive), then convert.
+            p = parse_line(
+                line,
+                width=GRID + 1,
+                height=GRID + 1,
+                index=self.count,
+                elements=self.elements,
+                box_format=self.box_format,
+            )
+            if isinstance(p, Command):
+                p = grid_to_frame(p, self.width, self.height)
+            return p
+        return parse_line(
+            line,
+            width=self.width,
+            height=self.height,
+            index=self.count,
+            elements=self.elements,
+            box_format=self.box_format,
+        )
+
+    def _finish_parsed(self, p: Parsed | None) -> list[Parsed]:
+        """Advance indices and emit an accompanying trailing `done` when present."""
+        if p is None:
+            return []
+        self.count += 1
+        out: list[Parsed] = [p]
+        if isinstance(p, Command) and p._trailing_done:
+            out.append(Command("done", {"text": ""}, "done", self.count))
+            self.count += 1
+        return out
+
+    def _flush_answer(self) -> list[Parsed]:
+        if self._answer_quote_lines is not None:
+            raw_joined = "\n".join(self._answer_quote_lines)
+            self._answer_quote_lines = None
+            s_joined = _clean(raw_joined)
+            after_verb = re.sub(r"^answer(?:\s*:|\s+)", "", s_joined, count=1).strip()
+            toks = draw.tokens(after_verb)
+            if isinstance(toks, list):
+                rebuilt = []
+                for tok in toks:
+                    if len(tok) >= 2 and tok[0] in "\"'" and tok[-1] == tok[0]:
+                        rebuilt.append(quote(draw.unquote(tok)))
+                    else:
+                        rebuilt.append(tok)
+                p = self._parse_single("answer " + " ".join(rebuilt))
+            else:
+                # Never closed: pass single-line header through parser so Rejected(unterminated) triggers.
+                p = self._parse_single(raw_joined.splitlines()[0])
+            return self._finish_parsed(p)
+        if self._answer_lines is None:
+            return []
+        lines = list(self._answer_lines)
+        self._answer_lines = None
+        while lines and not lines[-1].strip():
+            lines.pop()
+        body = "\n".join(lines).strip()
+        if not body:
+            return []
+        return self._finish_parsed(self._parse_single(f"answer {quote(body)}"))
+
+    @staticmethod
+    def _starts_unquoted_answer(line: str) -> str | None:
+        """If `line` starts a lowercase unquoted `answer ...` block, return its body."""
+        s = line.translate(_SMART).strip().rstrip("`").strip()
+        m = re.match(r"^answer(?:\s*:|\s+)(.+)$", s)
+        if not m:
+            return None
+        rest = m.group(1).strip()
+        # Exclude quoted single-line answers, element refs (#1), and coordinate prefixes (X Y "...").
+        if not rest or rest[0] in "\"'" or re.match(r"#\d+\b", rest) or re.match(_NUM, rest):
+            return None
+        return rest
+
+    def _is_command_boundary(self, line: str) -> bool:
+        """True when `line` begins a command or invalid command attempt rather than answer prose."""
+        s = line.translate(_SMART).strip().rstrip("`").strip()
+        if not s:
+            return False
+        # Unprefixed command line (or explicit lowercase verb command even if prefixed by list bullet)
+        m = re.match(r"([A-Za-z_]+)\b(.*)$", s)
+        if m:
+            word = m.group(1)
+            verb = VERB_ALIASES.get(word.lower(), word.lower())
+            if word.islower() and verb in VERBS:
+                return self._parse_single(s) is not None
+        pref_clean = _PREFIX.sub("", s, count=1).strip()
+        pm = re.match(r"([A-Za-z_]+)\b(.*)$", pref_clean)
+        if pm and pm.group(1).islower():
+            pverb = VERB_ALIASES.get(pm.group(1).lower(), pm.group(1).lower())
+            if pverb in VERBS:
+                return isinstance(self._parse_single(s), Command)
+        return False
 
     def _line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
@@ -672,25 +803,52 @@ class LineParser:
             if not rest or re.fullmatch(r"[A-Za-z0-9_-]+", rest) and rest.lower() not in VERBS:
                 return []
             line = rest
-        if self.space == NORM1000:
-            # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
-            if isinstance(p, Command):
-                p = grid_to_frame(p, self.width, self.height)
-        else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+            stripped = line.strip()
+        out: list[Parsed] = []
+        if self._answer_quote_lines is not None:
+            self._answer_quote_lines.append(line)
+            joined = "\n".join(self._answer_quote_lines)
+            s_joined = _clean(joined)
+            after_verb = re.sub(r"^answer(?:\s*:|\s+)", "", s_joined, count=1).strip()
+            toks = draw.tokens(after_verb)
+            if not (isinstance(toks, draw.Bad) and toks.reason == "unterminated quoted string"):
+                return self._flush_answer()
+            return []
+        if self._answer_lines is not None:
+            if not self._is_command_boundary(line):
+                self._answer_lines.append(line.rstrip())
+                return []
+            out.extend(self._flush_answer())
+        if self.guide:
+            if (body := self._starts_unquoted_answer(line)) is not None:
+                self._answer_lines = [body]
+                return out
+            s_clean = _clean(line)
+            if re.match(r"^answer(?:\s*:|\s+)", s_clean):
+                toks = draw.tokens(re.sub(r"^answer(?:\s*:|\s+)", "", s_clean, count=1).strip())
+                if isinstance(toks, draw.Bad) and toks.reason == "unterminated quoted string":
+                    self._answer_quote_lines = [line]
+                    return out
+        p = self._parse_single(line)
         if p is None:
             if stripped:
                 self.prose.append(stripped)
-            return []
-        self.count += 1
-        return [p]
+            return out
+        out.extend(self._finish_parsed(p))
+        return out
 
 
 def parse_all(
-    text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS, elements=None
+    text: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    space: str = PIXELS,
+    elements=None,
+    guide: bool = False,
+    box_format: str = "xywh",
 ) -> list[Parsed]:
-    p = LineParser(width=width, height=height, space=space, elements=elements)
+    p = LineParser(width=width, height=height, space=space, elements=elements, guide=guide, box_format=box_format)
     return p.feed(text) + p.flush()
 
 
@@ -705,11 +863,29 @@ def coordinate_space(provider, override: str | None = None) -> str:
     return space if space in COORDINATE_SPACES else PIXELS
 
 
+def provider_box_format(provider, override: str | None = None) -> str:
+    """Bounding-box convention of a provider (`xywh` default or `xyxy` edges)."""
+    if override and override != "auto":
+        if override not in draw.BOX_FORMATS:
+            raise ValueError(f"unknown box format {override!r}; use auto or one of {draw.BOX_FORMATS}")
+        return override
+    fmt = getattr(provider, "box_format", "xywh")
+    return fmt if fmt in draw.BOX_FORMATS else "xywh"
+
+
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.lower()
-    # Qwen3-VL uses relative coordinates. Qwen2.5-VL uses pixels.
+    # Qwen3-VL and Qwen3.5 use 0-1000 relative coordinates. Qwen2.5-VL uses pixels.
     name = model.rsplit("/", 1)[-1]
-    if re.match(r"qwen3-vl(?:$|[:-])", name):
+    if re.match(r"qwen(?:3-vl|3\.5|35)(?:$|[:-])", name):
         return NORM1000
     return NORM1000 if "gemini" in model else PIXELS
+
+
+def model_box_format(model: str) -> str:
+    """Explicit box edge format for models calibrated to (x1, y1, x2, y2)."""
+    name = model.lower().rsplit("/", 1)[-1]
+    if re.match(r"qwen(?:3\.5|35)(?:$|[:-])", name):
+        return "xyxy"
+    return "xywh"

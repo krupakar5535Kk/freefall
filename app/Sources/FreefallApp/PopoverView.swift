@@ -21,6 +21,9 @@ struct PopoverView: View {
             if let offer = state.modelOffer {
                 modelOffer(offer).padding(.horizontal, 14).padding(.bottom, 10)
             }
+            if let localIssue = state.localModelIssue {
+                localModelProblem(localIssue).padding(.horizontal, 14).padding(.bottom, 10)
+            }
             askField.padding(.horizontal, 14)
             talkHint.padding(.horizontal, 14).padding(.top, 6)
             if let note = state.talkMovedNote ?? state.shortcutNote {
@@ -73,6 +76,29 @@ struct PopoverView: View {
             if failed { Button("Retry") { state.connect() }.buttonStyle(LinkButton()) }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    func localModelProblem(_ issue: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(P.hold)
+                Text(issue).font(T.callout).foregroundStyle(P.ink).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .accessibilityElement(children: .combine)
+            HStack(spacing: 10) {
+                Button("Use Demo") {
+                    state.useDemoModel()
+                    state.brainSettingsChanged()
+                }.buttonStyle(PrimaryButton())
+                Button("Refresh") { state.refreshLocalModels() }.buttonStyle(LinkButton())
+                Button("Settings") { openSettings() }.buttonStyle(LinkButton())
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Theme.Radius.card).fill(P.surfaceSunken))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card).stroke(P.hold.opacity(0.6), lineWidth: 1))
     }
 
     /// The selected model cannot do real work (the Demo model, or no key):

@@ -333,6 +333,9 @@ final class AppState: ObservableObject {
     @Published var chatgptSignIn: ChatGPTPlan.SignIn = .unchecked
     /// Onboarding's "Signed in on this Mac": each agent CLI's own status check (category only).
     @Published var agentAccounts: [AgentCLI: AgentAccount] = [:]
+    /// Passive Ollama discovery results for Local provider selection (never mutates defaults).
+    @Published var localDiscovery: LocalModels.Discovery?
+    @Published var checkingLocalModels = false
     /// The onboarding page a first run left off on (`OnboardingStep.key`), so a
     /// relaunch (macOS asks to quit and reopen after Screen Recording) resumes there.
     var onboardingResumeStep: String? {
@@ -685,9 +688,38 @@ final class AppState: ObservableObject {
             useDemoModel()
         } else {
             provider = name
-            model = BrainLaunch.provider(named: name).defaultModel
+            let def = BrainLaunch.provider(named: name).defaultModel
+            if name == "Local", let d = localDiscovery, let best = LocalModels.preferredModel(in: d.models) {
+                model = best
+            } else {
+                model = def
+            }
         }
         applyBrainSettings()
+    }
+
+    var localModelIssue: String? {
+        guard provider == "Local", let d = localDiscovery else { return nil }
+        return LocalModels.availabilityError(selectedModel: model, discovery: d)
+    }
+
+    lazy var discoverLocalModels: (String?, @escaping (LocalModels.Discovery) -> Void) -> Void = { base, done in
+        Task {
+            let result = await LocalModels.discover(baseURL: base)
+            await MainActor.run { done(result) }
+        }
+    }
+
+    /// Passively queries local Ollama `/api/tags` (never starts Ollama or writes UserDefaults).
+    func refreshLocalModels() {
+        guard !checkingLocalModels else { return }
+        checkingLocalModels = true
+        let base = localBaseURL
+        discoverLocalModels(base) { [weak self] discovery in
+            guard let self else { return }
+            self.checkingLocalModels = false
+            self.localDiscovery = discovery
+        }
     }
 
     func failPending(_ why: String) {

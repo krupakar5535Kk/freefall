@@ -91,6 +91,33 @@ async def _sse_data(resp: httpx.Response) -> AsyncIterator[str | None]:
     yield None
 
 
+def _resolve_timeout(timeout: float | httpx.Timeout | None) -> httpx.Timeout:
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    if isinstance(timeout, (int, float)):
+        return httpx.Timeout(connect=10.0, read=float(timeout), write=30.0, pool=10.0)
+    return DEFAULT_TIMEOUT
+
+
+def _timeout_message(url: str, timeout_obj: httpx.Timeout) -> str:
+    parsed = httpx.URL(url)
+    host = parsed.host or "server"
+    read_s = timeout_obj.read
+    suffix = f" after {read_s:.0f} s" if isinstance(read_s, (int, float)) else ""
+    if _is_loopback(host):
+        return f"local model at {host} timed out{suffix} (cold load or CPU inference exceeded limit)"
+    return f"request to {host} timed out{suffix}"
+
+
+def _connect_message(url: str) -> str:
+    parsed = httpx.URL(url)
+    host = parsed.host or "server"
+    port = f":{parsed.port}" if parsed.port else ""
+    if _is_loopback(host):
+        return f"cannot reach local server at {host}{port} (start Ollama with `ollama serve`, or switch to Demo)"
+    return f"cannot connect to {host}"
+
+
 async def sse_json(
     url: str,
     *,
@@ -98,37 +125,44 @@ async def sse_json(
     payload: dict[str, Any],
     timing: StreamTiming | None = None,
     base_url: str = "",
+    timeout: float | httpx.Timeout | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
-        if timing:
-            timing.mark_headers()
-        if resp.status_code >= 400:
-            body = await resp.aread()
-            raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}")
-        pending: list[str] = []
-        async for data in _sse_data(resp):
-            if data is None:
-                if not pending:
-                    continue
-                raw = "\n".join(pending)
-                pending.clear()
-            elif pending:
-                pending.append(data)
-                continue
-            else:
-                # Some compatible servers omit separators between complete objects.
-                raw = data
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                # Only an incomplete first line can continue after a newline.
-                if data is not None and exc.pos == len(raw):
+    timeout_obj = _resolve_timeout(timeout)
+    try:
+        async with c.stream("POST", url, headers=headers, json=payload, timeout=timeout_obj) as resp:
+            if timing:
+                timing.mark_headers()
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                raise ProviderError(f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}")
+            pending: list[str] = []
+            async for data in _sse_data(resp):
+                if data is None:
+                    if not pending:
+                        continue
+                    raw = "\n".join(pending)
+                    pending.clear()
+                elif pending:
                     pending.append(data)
-                continue
-            if isinstance(event, dict):
-                yield event
+                    continue
+                else:
+                    # Some compatible servers omit separators between complete objects.
+                    raw = data
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    # Only an incomplete first line can continue after a newline.
+                    if data is not None and exc.pos == len(raw):
+                        pending.append(data)
+                    continue
+                if isinstance(event, dict):
+                    yield event
+    except httpx.TimeoutException as exc:
+        raise ProviderError(_timeout_message(url, timeout_obj)) from exc
+    except httpx.ConnectError as exc:
+        raise ProviderError(_connect_message(url)) from exc
 
 
 async def post_json(

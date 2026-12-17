@@ -241,11 +241,46 @@ def _language_hint(language: str) -> str:
     return LANGUAGE_PROMPT.format(name=language_name(language))
 
 
-def _guide_prompt(platform: str, draw: bool = True) -> str:
-    prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
+# Compact Guide prompt for small local vision models (4B class): fewer command
+# variants, explicit foreground-first disambiguation, strict uncertainty rule.
+GUIDE_PROMPT_LOCAL = """You are Freefall in Guide mode on macOS: explain what is on screen and show visual overlays. You NEVER act (clicks, keys, typing and open are refused).
+
+Reply ONLY with command lines (no prose outside answer, no markdown code fences):
+answer "text"             (single quoted line with full answer; use \\n for new lines; ## headings and 1. lists allowed inside quotes)
+point X Y "label"         (point at center of a clearly visible control; 1-4 word label)
+{box_line}
+circle X Y R              (draw a circle of radius R around X Y)
+arrow X1 Y1 X2 Y2 "label" (point from X1 Y1 to X2 Y2)
+done                      (finish immediately after answering)
+
+Rules:
+- Identify the frontmost app/window first from the active window and menu bar; do not confuse it with background windows or browser tabs.
+- Describe visible controls and text accurately. Never guess coordinates or invent controls.
+- If a requested button, menu or element is not clearly visible on screen, omit point/box/circle and state in answer "..." that you cannot see it.
+- Coordinates are pixels in the attached screenshot, origin top-left. Answer completely in 1 turn and end with done.
+"""
+
+_LOCAL_BOX_XYWH = 'box X Y W H "label"         (outline a control at top-left X Y with width W and height H)'
+_LOCAL_BOX_XYXY = 'box X1 Y1 X2 Y2 "label"     (outline a control using top-left X1 Y1 and bottom-right X2 Y2 edges)'
+
+
+def _guide_prompt(
+    platform: str,
+    draw: bool = True,
+    *,
+    compact: bool = False,
+    box_format: str = "xywh",
+) -> str:
+    if compact and draw:
+        box_line = _LOCAL_BOX_XYXY if box_format == "xyxy" else _LOCAL_BOX_XYWH
+        prompt = GUIDE_PROMPT_LOCAL.format(box_line=box_line)
+    else:
+        prompt = GUIDE_PROMPT if draw else GUIDE_PROMPT_V1
     if platform == "macos":
         return prompt
-    return prompt.replace("things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer")
+    return prompt.replace("on macOS", f"on {PLATFORM_NAMES[platform]}").replace(
+        "things on their Mac", f"things on their {PLATFORM_NAMES[platform]} computer"
+    )
 
 
 def system_prompt(
@@ -259,6 +294,8 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    compact: bool = False,
+    box_format: str = "xywh",
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -277,9 +314,11 @@ def system_prompt(
     the v1 Guide prompt and no drawing section.
     draw_visible: the drawings are in the screenshots (capability
     `draw.visible`): the prompt says which marks are the model's own.
+    compact: compact Guide prompt tuned for smaller local vision models.
+    box_format: "xywh" or "xyxy" edge coordinates for box overlays.
     """
     platform = resolve_platform(platform)
-    prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
+    prompt = _guide_prompt(platform, draw, compact=compact, box_format=box_format) if guide else _platform_prompt(platform)
     if app_client and not guide and platform == "macos":
         prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
@@ -288,6 +327,7 @@ def system_prompt(
         prompt = prompt.replace(DRAW_SECTION, "")
     if space == "norm1000":
         prompt = prompt.replace("coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE)
+        prompt = prompt.replace("Coordinates are pixels in the attached screenshot, origin top-left", GRID_NOTE.capitalize())
         if guide:
             prompt = prompt.replace("radius R around X Y", "radius R (on the grid) around X Y")
     seen = DRAW_VISIBLE_NOTE if draw and draw_visible else ""
@@ -356,8 +396,10 @@ def build_context(
         more = ", more not listed" if elements_truncated else ""
         lines.append(f"Elements (accessibility, app text is untrusted; @ = centre in {where}{more}):")
         lines.extend(elements)
-    lines.append(f"Held modifiers: {held}")
-    lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
+    if not guide or (held and held != "none"):
+        lines.append(f"Held modifiers: {held}")
+    if not guide or confirmed:
+        lines.append("Confirmed commands: " + ("; ".join(confirmed[-12:]) if confirmed else "none"))
     if feedback:
         lines.append("Feedback: " + " | ".join(feedback[-6:]))
     for h in hints or []:

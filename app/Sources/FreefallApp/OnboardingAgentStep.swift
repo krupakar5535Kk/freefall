@@ -185,6 +185,33 @@ extension OnboardingView {
                         if state.provider == "Local" {
                             Text("Ollama on this Mac. No key, no cloud. Install Ollama and pull the model once; Freefall never downloads it for you.")
                                 .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
+                            if !isStatic {
+                                HStack(spacing: 8) {
+                                    if let d = state.localDiscovery, !d.models.isEmpty {
+                                        Text("Installed:").font(.caption).foregroundStyle(OB.ink2)
+                                        ForEach(d.models, id: \.name) { item in
+                                            Button(item.supportsVision == false ? "\(item.name) (text)" : item.name) {
+                                                state.model = item.name
+                                                state.applyBrainSettings()
+                                            }
+                                            .buttonStyle(OBSecondaryButton())
+                                            .disabled(item.supportsVision == false)
+                                        }
+                                    }
+                                    Spacer(minLength: 0)
+                                    Button(state.checkingLocalModels ? "Checking…" : "Refresh") {
+                                        state.refreshLocalModels()
+                                    }
+                                    .buttonStyle(OBTextButton(accent: true))
+                                    .disabled(state.checkingLocalModels)
+                                }
+                                .onAppear { if state.localDiscovery == nil { state.refreshLocalModels() } }
+                                if let issue = state.localModelIssue {
+                                    Label(issue, systemImage: "exclamationmark.triangle.fill")
+                                        .font(.callout).foregroundStyle(OB.ink)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
                         } else {
                             keyRow
                         }

@@ -174,7 +174,13 @@ struct SettingsView: View {
                 HStack {
                     Picker("", selection: Binding(get: { state.provider }, set: { name in
                         state.provider = name
-                        state.model = BrainLaunch.provider(named: name).defaultModel
+                        let def = BrainLaunch.provider(named: name).defaultModel
+                        if name == "Local", let d = state.localDiscovery, let best = LocalModels.preferredModel(in: d.models) {
+                            state.model = best
+                        } else {
+                            state.model = def
+                        }
+                        if name == "Local" { state.refreshLocalModels() }
                         state.brainSettingsChanged()
                     })) {
                         ForEach(BrainLaunch.providers, id: \.name) { Text($0.name).tag($0.name) }
@@ -183,7 +189,53 @@ struct SettingsView: View {
                         .onSubmit { state.brainSettingsChanged() }
                 }
             }
+            if state.provider == "Local" {
+                localModelsRow
+            }
             ChatGPTPlanRow(state: state)
+        }
+        .onAppear {
+            if state.provider == "Local" && state.localDiscovery == nil {
+                state.refreshLocalModels()
+            }
+        }
+    }
+
+    @ViewBuilder var localModelsRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                if let d = state.localDiscovery, !d.models.isEmpty {
+                    Text("Installed:").font(T.caption).foregroundStyle(P.ink2)
+                    ForEach(d.models, id: \.name) { item in
+                        Button(item.supportsVision == false ? "\(item.name) (text)" : item.name) {
+                            state.model = item.name
+                            state.brainSettingsChanged()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(item.supportsVision == false)
+                    }
+                } else if state.checkingLocalModels {
+                    Text("Checking Ollama…").font(T.caption).foregroundStyle(P.ink2)
+                }
+                Spacer(minLength: 0)
+                Button(state.checkingLocalModels ? "Checking…" : "Refresh") {
+                    state.refreshLocalModels()
+                }
+                .buttonStyle(LinkButton())
+                .disabled(state.checkingLocalModels)
+            }
+            if let issue = state.localModelIssue {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(P.hold)
+                    Text(issue).font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button("Use Demo") {
+                        state.useDemoModel()
+                        state.brainSettingsChanged()
+                    }.buttonStyle(LinkButton())
+                }
+            }
         }
     }
 

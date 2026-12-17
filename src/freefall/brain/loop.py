@@ -35,6 +35,7 @@ from ..commands import (
     element_name,
     element_describe,
     parse_line,
+    provider_box_format,
     quote,
 )
 from ..decide import base as dq
@@ -278,6 +279,7 @@ class Brain:
         self.decider = decider
         self.ring = ring
         self.space = coordinate_space(provider, (config or BrainConfig()).coordinate_space)
+        self.box_format = provider_box_format(provider)
         self.executor = executor
         self.gate = gate
         self.clock = clock
@@ -335,6 +337,7 @@ class Brain:
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
         self.draw_budget = draw.DrawBudget()
+        self._drawings_visible = False
         # Repeated-step guard: the action lines of this turn and of the last
         # turn that acted, and how many turns in a row repeated them.
         self._turn_actions: list[str] = []
@@ -602,6 +605,7 @@ class Brain:
         """The client reported something about the drawings (`draw.event`)."""
         if kind == "cleared":
             self.draw_budget.cleared()
+            self._drawings_visible = False
         elif kind == "dismissed":
             self.draw_budget.dismissed(ids or [])
         line = draw.feedback_line(kind, ids, by)
@@ -1049,6 +1053,11 @@ class Brain:
             status = "ok, simulated"
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
+        if res.error is None:
+            if cmd.verb == "clear":
+                self._drawings_visible = False
+            elif cmd.verb in (draw.ALL_DRAW_VERBS | {"point_at", "el_point"}) - {"erase"}:
+                self._drawings_visible = True
         self.confirmed.append(f"{cmd.as_written} ({status})")
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
@@ -1288,6 +1297,8 @@ class Brain:
         self.feedback = []
         images = list(frames) + self.extra_images
         self.extra_images = []
+        compact = bool(getattr(self.provider, "compact_guide", False))
+        draw_visible = self.cfg.draw_visible and (self._drawings_visible if compact else True)
         prompt = system_prompt(
             self.space,
             pointer=self.pointer is not None and not self.cfg.guide,
@@ -1297,7 +1308,9 @@ class Brain:
             language=self.cfg.language,
             app_client=self.cfg.app_client,
             draw=self.cfg.draw,
-            draw_visible=self.cfg.draw_visible,
+            draw_visible=draw_visible,
+            compact=compact,
+            box_format=self.box_format,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -1314,7 +1327,14 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        parser = LineParser(
+            width=frame.width,
+            height=frame.height,
+            space=self.space,
+            elements=table if table else None,
+            guide=self.cfg.guide,
+            box_format=self.box_format,
+        )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []
