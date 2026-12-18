@@ -40,7 +40,8 @@ def normalize_for_eval(text: str) -> str:
 
     Uses NFC normalization so Telugu consonant+matra syllables stay canonical,
     preserves Unicode letter/number/mark categories (`L`, `N`, `M`) and internal
-    numeric separators (`3.5`, `3:30`), and folds punctuation/symbols to spaces.
+    numeric separators (`3.5`, `3:30`), drops invisible format characters such as
+    ZWJ/ZWNJ without splitting words, and folds punctuation/symbols to spaces.
     """
     nfc = unicodedata.normalize("NFC", text or "")
     nfc = nfc.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", " ").replace("\u201d", " ")
@@ -52,6 +53,8 @@ def normalize_for_eval(text: str) -> str:
             out.append("." if ch == "\x00" else ":")
             continue
         cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
         if cat[0] in ("L", "N", "M"):
             out.append(ch.lower() if "LATIN" in unicodedata.name(ch, "") else ch)
         elif ch in ("'", "-"):

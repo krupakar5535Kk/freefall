@@ -38,7 +38,14 @@ from benchmarks.voice.experiments import (  # noqa: E402
     summarize_server_comparison,
 )
 from benchmarks.voice.metrics import score_transcript  # noqa: E402
-from benchmarks.voice.monitor import ProcessMonitor, inspect_wav  # noqa: E402
+from benchmarks.voice.monitor import (  # noqa: E402
+    ApprovedAudioError,
+    ProcessMonitor,
+    inspect_wav,
+    resolve_approved_audio_path,
+    validate_approved_audio_dir,
+    validate_manifest_audio_relpath,
+)
 
 DEFAULT_MANIFEST = Path(__file__).resolve().parent / "manifest.json"
 DEFAULT_AUDIO_DIR = Path(__file__).resolve().parent / "audio"
@@ -71,8 +78,10 @@ def load_manifest(path: Path) -> dict[str, Any]:
             raise ValueError(f"{sid}: invalid primary_metric {item.get('primary_metric')!r}")
         if not isinstance(item.get("ground_truth"), str) or not item["ground_truth"].strip():
             raise ValueError(f"{sid}: ground_truth must be a non-empty string")
-        if not isinstance(item.get("filename"), str) or not item["filename"].strip():
-            raise ValueError(f"{sid}: filename must be a non-empty string")
+        raw_audio = item.get("audio_path") or item.get("filename") or ""
+        validate_manifest_audio_relpath(raw_audio)
+        if item.get("filename"):
+            validate_manifest_audio_relpath(item["filename"])
     return data
 
 
@@ -136,11 +145,13 @@ def prepare_review(
     approve_ids: list[str] | None = None,
     edits: dict[str, str] | None = None,
     interactive: bool = False,
+    allowed_roots: list[Path] | None = None,
     out_manifest: Path | None = None,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> dict[str, Any]:
     """Inspect supplied WAVs alongside ground truths and optionally mark samples reviewed."""
+    validate_approved_audio_dir(audio_dir, allowed_roots=allowed_roots)
     manifest = copy.deepcopy(load_manifest(manifest_path))
     selected_ids = {s["id"] for s in filter_samples(manifest, sample_ids)}
     approve_set = set(approve_ids or [])
@@ -157,7 +168,7 @@ def prepare_review(
                 raise ValueError(f"{sid}: edited ground_truth cannot be empty")
             sample["ground_truth"] = edits[sid].strip()
 
-        wav_path = Path(sample["audio_path"]) if sample.get("audio_path") else (audio_dir / sample["filename"])
+        wav_path = resolve_approved_audio_path(audio_dir, sample, allowed_roots=allowed_roots)
         wav_meta = inspect_wav(wav_path)
 
         if interactive:
@@ -276,6 +287,69 @@ def build_summaries(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def validate_dataset(
+    manifest_path: Path,
+    audio_dir: Path,
+    *,
+    sample_ids: list[str] | None = None,
+    allowed_roots: list[Path] | None = None,
+) -> dict[str, Any]:
+    """Validate dataset containment, file existence, WAV properties, and speech energy."""
+    approved_dir = validate_approved_audio_dir(audio_dir, allowed_roots=allowed_roots)
+    manifest = load_manifest(manifest_path)
+    samples = filter_samples(manifest, sample_ids)
+
+    entries: list[dict[str, Any]] = []
+    counts = {"ready": 0, "silent": 0, "missing": 0, "invalid": 0, "path_rejected": 0}
+    for sample in samples:
+        sid = sample["id"]
+        rel_display = sample.get("audio_path") or sample.get("filename") or ""
+        try:
+            wav_path = resolve_approved_audio_path(approved_dir, sample, allowed_roots=allowed_roots)
+        except ApprovedAudioError as exc:
+            counts["path_rejected"] += 1
+            entries.append(
+                {
+                    "id": sid,
+                    "category": sample["category"],
+                    "audio_path": rel_display,
+                    "status": "path_rejected",
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        meta = inspect_wav(wav_path)
+        if not meta.get("exists"):
+            status = "missing"
+        elif not meta.get("valid"):
+            status = "invalid"
+        elif not meta.get("has_speech"):
+            status = "silent"
+        else:
+            status = "ready"
+        counts[status] += 1
+        entries.append(
+            {
+                "id": sid,
+                "category": sample["category"],
+                "expected_language": sample["expected_language"],
+                "audio_path": rel_display,
+                "status": status,
+                "audio": meta,
+            }
+        )
+
+    return {
+        "manifest_name": manifest.get("name"),
+        "approved_audio_dir": str(approved_dir),
+        "total": len(entries),
+        "counts": counts,
+        "all_ready": counts["ready"] == len(entries),
+        "samples": entries,
+    }
+
+
 def run_benchmark(
     manifest_path: Path,
     audio_dir: Path,
@@ -285,6 +359,7 @@ def run_benchmark(
     server_url: str = DEFAULT_SERVER_URL,
     timeout_s: float = LOCAL_STT_TIMEOUT_S,
     require_reviewed: bool = False,
+    allowed_roots: list[Path] | None = None,
     server_pids: list[int] | None = None,
     whisper_log: Path | None = None,
     startup_load_s: float | None = None,
@@ -293,6 +368,7 @@ def run_benchmark(
 ) -> dict[str, Any]:
     """Run offline local Whisper transcription & scoring across supplied WAV files."""
     checked_url = loopback_url(server_url)
+    validate_approved_audio_dir(audio_dir, allowed_roots=allowed_roots)
     manifest = load_manifest(manifest_path)
     samples = filter_samples(manifest, sample_ids)
     if require_reviewed:
@@ -305,7 +381,7 @@ def run_benchmark(
     with ProcessMonitor(server_pids or []) as monitor:
         for sample in samples:
             sid = sample["id"]
-            wav_path = Path(sample["audio_path"]) if sample.get("audio_path") else (audio_dir / sample["filename"])
+            wav_path = resolve_approved_audio_path(audio_dir, sample, allowed_roots=allowed_roots)
             if sid not in cache_wavs:
                 meta = inspect_wav(wav_path)
                 pcm24: bytes | None = None
@@ -600,6 +676,7 @@ def _run_server_experiment(
     sample_ids: list[str] | None,
     timeout_s: float,
     require_reviewed: bool,
+    allowed_roots: list[Path] | None = None,
     out_dir: Path,
 ) -> dict[str, Any]:
     plan = build_experiment_plan(experiment_key, whisper_bin=whisper_bin, model_path=model_path)["experiments"][0]
@@ -629,6 +706,7 @@ def _run_server_experiment(
                 server_url=url,
                 timeout_s=timeout_s,
                 require_reviewed=require_reviewed,
+                allowed_roots=allowed_roots,
                 server_pids=[proc.pid],
                 whisper_log=log_path,
                 startup_load_s=load_s,
@@ -654,9 +732,18 @@ def build_cli() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Freefall Phase 9 offline voice STT benchmark tool")
     sub = p.add_subparsers(dest="cmd", required=True)
 
+    val = sub.add_parser("validate", help="Validate supplied WAV dataset paths, formats, and durations offline")
+    val.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    val.add_argument("--audio-dir", type=Path, default=DEFAULT_AUDIO_DIR)
+    val.add_argument("--allowed-root", type=Path, action="append", default=None)
+    val.add_argument("--samples", nargs="*", default=None)
+    val.add_argument("--strict", action="store_true", help="Exit 1 unless every selected sample is ready")
+    val.add_argument("--out", type=Path, default=None)
+
     rev = sub.add_parser("review", help="Inspect audio files and review ground-truth transcripts before scoring")
     rev.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     rev.add_argument("--audio-dir", type=Path, default=DEFAULT_AUDIO_DIR)
+    rev.add_argument("--allowed-root", type=Path, action="append", default=None)
     rev.add_argument("--samples", nargs="*", default=None)
     rev.add_argument("--approve-ids", nargs="*", default=None, help="Sample IDs to mark reviewed, or ALL")
     rev.add_argument("--interactive", action="store_true")
@@ -665,6 +752,7 @@ def build_cli() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="Transcribe local WAV files against loopback whisper-server and score")
     run.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     run.add_argument("--audio-dir", type=Path, default=DEFAULT_AUDIO_DIR)
+    run.add_argument("--allowed-root", type=Path, action="append", default=None)
     run.add_argument("--languages", nargs="+", default=["expected"], help="e.g. expected, en, te, auto")
     run.add_argument("--samples", nargs="*", default=None)
     run.add_argument("--server-url", default=DEFAULT_SERVER_URL)
@@ -684,6 +772,7 @@ def build_cli() -> argparse.ArgumentParser:
     exp.add_argument("--experiment", choices=["threads", "audio-ctx", "early-stt", "all"], required=True)
     exp.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     exp.add_argument("--audio-dir", type=Path, default=DEFAULT_AUDIO_DIR)
+    exp.add_argument("--allowed-root", type=Path, action="append", default=None)
     exp.add_argument("--languages", nargs="+", default=["expected"])
     exp.add_argument("--samples", nargs="*", default=None)
     exp.add_argument("--server-url", default=DEFAULT_SERVER_URL)
@@ -698,6 +787,21 @@ def build_cli() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_cli().parse_args(argv)
+    if args.cmd == "validate":
+        report = validate_dataset(
+            args.manifest,
+            args.audio_dir,
+            sample_ids=args.samples,
+            allowed_roots=args.allowed_root,
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps({k: v for k, v in report.items() if k != "samples"}, indent=2))
+        if args.strict and not report["all_ready"]:
+            return 1
+        return 0
+
     if args.cmd == "review":
         out = prepare_review(
             args.manifest,
@@ -705,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
             sample_ids=args.samples,
             approve_ids=args.approve_ids,
             interactive=args.interactive,
+            allowed_roots=args.allowed_root,
             out_manifest=args.out,
         )
         print(json.dumps({"review_summary": out["review_summary"], "written_to": out["written_to"]}, indent=2))
@@ -720,6 +825,7 @@ def main(argv: list[str] | None = None) -> int:
             server_url=args.server_url,
             timeout_s=args.timeout_s,
             require_reviewed=args.require_reviewed,
+            allowed_roots=args.allowed_root,
             server_pids=args.server_pid,
             whisper_log=args.whisper_log,
         )
@@ -769,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                         sample_ids=args.samples,
                         timeout_s=args.timeout_s,
                         require_reviewed=args.require_reviewed,
+                        allowed_roots=args.allowed_root,
                         out_dir=out_dir,
                     )
                 )
@@ -781,6 +888,7 @@ def main(argv: list[str] | None = None) -> int:
                         server_url=args.server_url,
                         language=lang,
                         timeout_s=args.timeout_s,
+                        allowed_roots=args.allowed_root,
                     )
                 )
 

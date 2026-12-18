@@ -21,7 +21,7 @@ from freefall.audio.utterance import clean_transcript, heard_speech
 from freefall.config import Config
 
 from .metrics import score_transcript
-from .monitor import ProcessMonitor, inspect_wav, parse_whisper_timings
+from .monitor import ProcessMonitor, inspect_wav, parse_whisper_timings, resolve_approved_audio_path
 
 PCM24_RATE = 24_000
 CHUNK_MS = 40
@@ -335,6 +335,7 @@ def run_early_stt_experiment(
     pause_ms: int = 350,
     chunk_sleep_s: float = 0.04,
     server_pids: list[int] | None = None,
+    allowed_roots: list[Path] | None = None,
     stt_factory: Callable[[Config], Any] | None = None,
 ) -> dict[str, Any]:
     """Compare stt_early='off' vs stt_early='on' without altering Config defaults."""
@@ -346,7 +347,7 @@ def run_early_stt_experiment(
         arm_rows: list[dict[str, Any]] = []
         with ProcessMonitor(server_pids or []) as mon:
             for sample in samples:
-                wav_path = Path(sample["audio_path"]) if sample.get("audio_path") else (audio_dir / sample["filename"])
+                wav_path = resolve_approved_audio_path(audio_dir, sample, allowed_roots=allowed_roots)
                 wav_meta = inspect_wav(wav_path)
                 if not wav_meta.get("valid"):
                     arm_rows.append(

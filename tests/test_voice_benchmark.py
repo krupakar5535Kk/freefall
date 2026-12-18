@@ -36,7 +36,15 @@ from benchmarks.voice.metrics import (  # noqa: E402
     telugu_script_metrics,
     word_error_rate,
 )
-from benchmarks.voice.monitor import ProcessMonitor, inspect_wav, parse_whisper_timings  # noqa: E402
+from benchmarks.voice.monitor import (  # noqa: E402
+    ApprovedAudioError,
+    ProcessMonitor,
+    inspect_wav,
+    parse_whisper_timings,
+    resolve_approved_audio_path,
+    validate_approved_audio_dir,
+    validate_manifest_audio_relpath,
+)
 from benchmarks.voice.runner import (  # noqa: E402
     DEFAULT_MANIFEST,
     filter_samples,
@@ -46,6 +54,7 @@ from benchmarks.voice.runner import (  # noqa: E402
     render_markdown,
     rescore_results,
     run_benchmark,
+    validate_dataset,
 )
 
 
@@ -84,6 +93,9 @@ def test_manifest_has_25_valid_phase9_samples():
     cats: dict[str, int] = {}
     for s in samples:
         cats[s["category"]] = cats.get(s["category"], 0) + 1
+        assert s["audio_path"] == s["filename"]
+        assert validate_manifest_audio_relpath(s["audio_path"]).name.endswith(".wav")
+        assert s["notes"].strip()
         assert s["expected_language"] in ("te", "en")
         assert s["ground_truth_reviewed"] is False
         assert unicodedata.is_normalized("NFC", s["ground_truth"])
@@ -112,6 +124,37 @@ def test_normalization_and_wer_cer_preserve_telugu_matras_and_numbers():
     en_wer = word_error_rate("Check port 8178.", "check port 8178")
     assert en_wer["wer"] == 0.0
     assert en_wer["exact_normalized"] is True
+
+    # Analytical WER checks: exact 1/4 = 0.25 for substitution, insertion, deletion.
+    sub_wer = word_error_rate("open the chrome window", "open the finder window")
+    assert sub_wer["edits"] == 1 and sub_wer["ref_words"] == 4 and sub_wer["wer"] == 0.25
+
+    ins_wer = word_error_rate("open the chrome window", "open the new chrome window")
+    assert ins_wer["edits"] == 1 and ins_wer["ref_words"] == 4 and ins_wer["wer"] == 0.25
+
+    del_wer = word_error_rate("open the chrome window", "open chrome window")
+    assert del_wer["edits"] == 1 and del_wer["ref_words"] == 4 and del_wer["wer"] == 0.25
+
+    # Analytical CER + Telugu Unicode preservation (matras, virama, anusvara, ZWNJ/ZWJ, NFD/NFC).
+    exact_te_ref = "ఈ స్క్రీన్"
+    exact_te_hyp = "ఆ స్క్రీన్"
+    exact_cer = char_error_rate(exact_te_ref, exact_te_hyp)
+    assert exact_cer["edits"] == 1 and exact_cer["ref_chars"] == 10
+    assert exact_cer["cer"] == pytest.approx(1 / 10, abs=1e-4)
+    assert exact_cer["cer_no_spaces"] == pytest.approx(1 / 9, abs=1e-4)
+
+    nfd_te = unicodedata.normalize("NFD", "ప్రోగ్రామ్ చెప్పు దయచేసి")
+    zwj_te = "ప్రోగ్రామ్\u200c చె\u200dప్పు దయచేసి."
+    assert normalize_for_eval(zwj_te) == normalize_for_eval(nfd_te) == "ప్రోగ్రామ్ చెప్పు దయచేసి"
+    assert char_error_rate(nfd_te, zwj_te)["cer"] == 0.0
+    assert word_error_rate(nfd_te, zwj_te)["wer"] == 0.0
+
+    # Mixed Tenglish synthetic case preserves Telugu script alongside English nouns and numbers.
+    tenglish_wer = word_error_rate(
+        "నా Chrome window లో Qwen 3.5 check చేయి.",
+        "నా chrome window లో qwen 3.5 check చేయి",
+    )
+    assert tenglish_wer["wer"] == 0.0 and tenglish_wer["exact_normalized"] is True
 
 
 def test_telugu_script_preservation_detects_wrong_script_and_transliteration():
@@ -429,3 +472,127 @@ def test_isolated_experiment_plans_and_early_stt_comparison(tmp_path, capsys):
     assert trunc["truncation_warnings"] and trunc["truncation_warnings"][0]["sample_id"] == "TE-03"
     # Verify production Config default stayed untouched.
     assert Config().stt_early == "auto"
+
+
+def test_dataset_path_containment_blocks_escapes_and_symlinks(tmp_path):
+    approved_root = tmp_path / "workspace"
+    audio_dir = approved_root / "audio"
+    audio_dir.mkdir(parents=True)
+    outside = tmp_path / "outside_recording.wav"
+    _make_voiced_wav(outside)
+
+    bad_relpaths = [
+        "../outside_recording.wav",
+        "subdir/../../outside_recording.wav",
+        str(outside),
+        "~/VoiceMemos/secret.wav",
+        "C:\\audio\\TE-01.wav",
+        "TE-01.mp3",
+        "TE-01.txt",
+        "bad\x00name.wav",
+    ]
+    for raw in bad_relpaths:
+        with pytest.raises(ApprovedAudioError):
+            resolve_approved_audio_path(audio_dir, {"id": "TE-01", "audio_path": raw})
+
+    with pytest.raises(ApprovedAudioError, match="does not match audio_path"):
+        resolve_approved_audio_path(
+            audio_dir,
+            {"id": "TE-01", "audio_path": "TE-01.wav", "filename": "TE-02.wav"},
+        )
+
+    # Broad directories (home or filesystem root) are refused as dataset roots.
+    with pytest.raises(ApprovedAudioError, match="broad directory"):
+        validate_approved_audio_dir(Path.home())
+    with pytest.raises(ApprovedAudioError, match="broad directory"):
+        validate_approved_audio_dir(Path(approved_root.anchor or "/"))
+
+    # --allowed-root enforcement rejects directories outside the approved tree.
+    other_dir = tmp_path / "other_dir"
+    other_dir.mkdir()
+    with pytest.raises(ApprovedAudioError, match="outside allowed roots"):
+        validate_approved_audio_dir(other_dir, allowed_roots=[approved_root])
+
+    # Symlink file pointing outside audio_dir must be rejected before reading.
+    linked_wav = audio_dir / "TE-01.wav"
+    linked_wav.symlink_to(outside)
+    with pytest.raises(ApprovedAudioError, match="symlink"):
+        resolve_approved_audio_path(audio_dir, {"id": "TE-01", "audio_path": "TE-01.wav"})
+
+    bad_manifest = tmp_path / "bad_manifest.json"
+    bad_manifest.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "samples": [
+                    {
+                        "id": "TE-01",
+                        "category": "telugu",
+                        "audio_path": "../outside_recording.wav",
+                        "ground_truth": "ఆపు.",
+                        "expected_language": "te",
+                        "expected_script": "telugu",
+                        "primary_metric": "cer",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ApprovedAudioError):
+        load_manifest(bad_manifest)
+
+
+def test_audio_format_validation_and_validate_subcommand(tmp_path, capsys):
+    audio_dir = tmp_path / "dataset"
+    _make_voiced_wav(audio_dir / "EN-01.wav", seconds=0.5, rate=24_000)
+
+    # Stereo 48 kHz PCM16 WAV is valid with downmix + resample warnings.
+    stereo_pcm = b"\x00\x10\x00\x10\x00\xf0\x00\xf0" * 4000
+    stereo_wav = audio_dir / "EN-02.wav"
+    with wave.open(str(stereo_wav), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48_000)
+        w.writeframes(stereo_pcm)
+    stereo_meta = inspect_wav(stereo_wav)
+    assert stereo_meta["valid"] is True and stereo_meta["channels"] == 2
+    assert stereo_meta["has_speech"] is True and stereo_meta["warnings"]
+
+    # Empty (0-frame) WAV is rejected cleanly.
+    empty_wav = audio_dir / "EN-03.wav"
+    write_wav(empty_wav, b"", 24_000)
+    assert inspect_wav(empty_wav)["valid"] is False
+
+    # Unsupported 4000 Hz sample rate is rejected cleanly.
+    low_rate_wav = audio_dir / "EN-04.wav"
+    write_wav(low_rate_wav, b"\x00\x10\x00\xf0" * 500, 4_000)
+    low_meta = inspect_wav(low_rate_wav)
+    assert low_meta["valid"] is False and "4000" in low_meta["error"]
+
+    # Duration > 120 s exceeds dataset single-utterance cap.
+    long_wav = audio_dir / "EN-05.wav"
+    write_wav(long_wav, b"\x00\x10\x00\xf0" * (8_000 * 61), 8_000)  # 122 s
+    long_meta = inspect_wav(long_wav)
+    assert long_meta["valid"] is False and long_meta["within_max_duration"] is False
+
+    # Silent WAV stays valid on format but is marked silent cleanly.
+    silent_wav = audio_dir / "CM-01.wav"
+    write_wav(silent_wav, b"\x00\x00" * 12_000, 24_000)
+    silent_meta = inspect_wav(silent_wav)
+    assert silent_meta["valid"] is True and silent_meta["has_speech"] is False
+
+    rep = validate_dataset(
+        DEFAULT_MANIFEST,
+        audio_dir,
+        sample_ids=["EN-01", "EN-02", "EN-03", "EN-04", "EN-05", "CM-01", "TE-01"],
+    )
+    assert rep["counts"] == {"ready": 2, "silent": 1, "missing": 1, "invalid": 3, "path_rejected": 0}
+    assert rep["all_ready"] is False
+
+    # Strict validation fails when non-ready items exist, and succeeds when all selected are ready.
+    assert bench_main(["validate", "--audio-dir", str(audio_dir), "--samples", "EN-01", "EN-03", "--strict"]) == 1
+    _ = capsys.readouterr()
+    assert bench_main(["validate", "--audio-dir", str(audio_dir), "--samples", "EN-01", "EN-02", "--strict"]) == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["all_ready"] is True and out_json["counts"]["ready"] == 2
