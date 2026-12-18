@@ -303,4 +303,76 @@ final class FakeSink: PCMSink {
         #expect(errors.value.first?.contains("HTTP 401") == true)
         #expect(!errors.value.joined().contains("sk-secret"))
     }
+
+    @MainActor @Test func guideAnswersAreSpokenCleanlyWhenEnabledWithoutTouchingCardsOrSafety() async throws {
+        // Speak replies enabled without OpenAI key -> defaults to SystemSpeech.
+        var enabledCfg = SessionConfig()
+        enabledCfg.mode = .guide
+        enabledCfg.inputTap = false
+        enabledCfg.speech = SpeechSettings(enabled: true, engine: .system)
+        let overlaySession = ClientSession(config: enabledCfg, overlay: OverlayController())
+        #expect(overlaySession.speaker is SystemSpeech)
+        overlaySession.latest = m
+        overlaySession.drawLookup = { _, _, _ in (nil, []) }
+        let fake = FakeSpeech()
+        overlaySession.speaker = fake
+
+        let store = try #require(overlaySession.overlay?.drawing.store)
+        var done: [(String, ExecOutcome)] = []
+        overlaySession.events.commandDone = { c, out in done.append((c.line, out)) }
+
+        overlaySession.queue = [
+            WireCommand(cmdID: "g1", line: "answer \"## Safari\\n1. Click **File**\\n- Then click [Save](https://example.com)\"", mode: "guide"),
+        ]
+        overlaySession.pump()
+        await waitUntil { done.count == 1 }
+        // Terminal task.updated ("done") must not drop turn dedupe before a duplicate say arrives.
+        overlaySession.handle(Envelope(type: EventType.taskUpdated, ts: 0.5,
+                                       data: ["task_id": "t1", "title": "First", "state": "done", "origin": "user"]))
+        // Equivalent `say` event in the same turn must not double-speak.
+        overlaySession.handle(sayEnvelope("Safari\n1. Click File\nThen click Save"))
+        #expect(done.allSatisfy { $0.1.ok && $0.1.via == "overlay" })
+        // Answer card keeps original formatted text in DrawStore while TTS speaks cleaned Markdown once.
+        let card = try #require(store.items.first { $0.spec.shape == .answer })
+        #expect(card.spec.text?.contains("## Safari") == true)
+        #expect(fake.spoken == ["Safari\n1. Click File\nThen click Save"])
+
+        // New turn resets dedupe so answering again still speaks; say->answer order also dedupes.
+        overlaySession.handle(Envelope(type: EventType.taskUpdated, ts: 1,
+                                       data: ["task_id": "t2", "title": "Next", "state": "active", "origin": "user"]))
+        overlaySession.handle(sayEnvelope("Second turn answer"))
+        overlaySession.queue = [WireCommand(cmdID: "g3", line: #"answer "**Second turn answer**""#, mode: "guide")]
+        overlaySession.pump()
+        await waitUntil { done.count == 2 }
+        #expect(fake.spoken == ["Safari\n1. Click File\nThen click Save", "Second turn answer"])
+
+        // Esc silences current speech immediately without terminating the session.
+        overlaySession.escapePressed()
+        #expect(fake.stops == 1)
+        // Stop silences speech immediately and prevents queued answers after stop.
+        overlaySession.userStop()
+        #expect(fake.stops == 2)
+        overlaySession.queue = [WireCommand(cmdID: "g4", line: #"answer "Never spoken""#, mode: "guide")]
+        overlaySession.pump()
+        #expect(fake.spoken.count == 2)
+
+        // Unsafe non-Guide command remains strictly rejected.
+        var silentCfg = SessionConfig()
+        silentCfg.mode = .guide
+        silentCfg.speech = SpeechSettings(enabled: false)
+        let offSession = ClientSession(config: silentCfg)
+        #expect(offSession.speaker == nil)
+        offSession.latest = m
+        var offDone: [(String, ExecOutcome)] = []
+        offSession.events.commandDone = { c, out in offDone.append((c.line, out)) }
+        offSession.queue = [
+            WireCommand(cmdID: "u1", line: #"answer "Silent answer""#, mode: "guide"),
+            WireCommand(cmdID: "u2", line: "click 100 100", mode: "guide"),
+        ]
+        offSession.pump()
+        await waitUntil { offDone.count == 2 }
+        #expect(offDone[0].1.ok)
+        #expect(!offDone[1].1.ok && offDone[1].1.error == Executor.guideRefusal)
+        #expect(offSession.executor.postedCount == 0 && overlaySession.executor.postedCount == 0)
+    }
 }

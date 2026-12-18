@@ -45,12 +45,13 @@ def clean_transcript(text: str) -> str:
 
 def _norm(text: str) -> str:
     """Lower case, no punctuation except ' and -, no combining marks (Arabic
-    short vowels, decomposed accents), single spaces."""
+    short vowels, decomposed accents), single spaces. Telugu vowel signs and
+    virama (U+0C00..U+0C7F) are essential syllable components, so they stay."""
     s = unicodedata.normalize("NFD", text.replace("’", "'").lower())
     s = "".join(
         " " if unicodedata.category(ch)[0] == "P" and ch not in "'-" else ch
         for ch in s
-        if unicodedata.category(ch) != "Mn"
+        if unicodedata.category(ch) != "Mn" or "\u0c00" <= ch <= "\u0c7f"
     )
     return " ".join(s.split()).strip(" '-")
 
@@ -125,9 +126,22 @@ _STOP_WORDS = {
     "остановись",
     "хватит",
     "отмена",
+    # Telugu
+    "ఆపు",
+    "ఆపండి",
+    "ఆపేయ్",
+    "ఆపేయండి",
+    "ఆగు",
+    "ఆగండి",
+    "వద్దు",
+    "రద్దు చేయి",
+    "రద్దు చేయండి",
 }
 _STOP_WORDS = {_norm(w) for w in _STOP_WORDS}
-_POLITE = r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك"
+_POLITE = (
+    r"hey|ok|okay|please|freefall|s'il te plait|por favor|bitte|من فضلك|"
+    + re.escape(_norm("దయచేసి"))
+)
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 

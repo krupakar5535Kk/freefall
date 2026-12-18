@@ -1,3 +1,4 @@
+import FreefallClient
 import Foundation
 import FreefallCore
 import Testing
@@ -101,4 +102,38 @@ import Testing
 @Test func demoLineDoesNotPromiseNothingLeavesTheMac() {
     #expect(OnboardingView.demoLine.hasPrefix("Demo runs on this Mac and never acts."))
     #expect(!OnboardingView.demoLine.contains("Nothing leaves"))
+}
+
+@MainActor
+@Test func quietSessionsAndPassiveWhisperStatusRespectSafetyAndState() {
+    let suite = "ai.freefall.app.whisper-status-tests"
+    guard let store = UserDefaults(suiteName: suite) else { return }
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let state = AppState(store: store)
+    state.quietSessions = true
+    var cfg = SessionConfig()
+    cfg.speech = nil
+    let quietSession = ClientSession(config: cfg)
+    state.session = quietSession
+    state.voiceOn = true
+    #expect(quietSession.speaker == nil)
+    #expect(!state.liveVoice)
+
+    var checks = 0
+    state.checkLocalWhisper = { done in
+        checks += 1
+        done(.running)
+    }
+    state.refreshLocalWhisperStatus()
+    #expect(checks == 1 && state.localWhisperStatus == .running)
+    state.checkLocalWhisper = { done in
+        checks += 1
+        done(.unavailable)
+    }
+    state.refreshLocalWhisperStatus()
+    #expect(checks == 2 && state.localWhisperStatus == .unavailable)
+    // Passive checks do not alter voice preferences.
+    #expect(!state.voiceLocal && state.voiceLanguage.isEmpty)
 }

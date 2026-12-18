@@ -160,8 +160,11 @@ public final class ClientSession {
     var readingFocus = false
     var stateTimer: Timer?
 
-    /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
+    /// Speaks `say` and Guide `answer` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
+    /// Per-turn normalized texts already spoken so identical `answer` and `say` lines never double-speak.
+    private var spokenInTurn: Set<String> = []
+    private var activeTaskID: String?
 
     /// For a drawing at a point: the window under it (the drawing follows it)
     /// and the password fields of the app to check (frames only). Tests
@@ -210,7 +213,10 @@ public final class ClientSession {
     }
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
-    public func stopSpeaking() { speaker?.stop() }
+    public func stopSpeaking() {
+        spokenInTurn.removeAll()
+        speaker?.stop()
+    }
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
@@ -280,6 +286,7 @@ public final class ClientSession {
 
     public func close() {
         stopped = true
+        stopSpeaking()
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
@@ -295,6 +302,8 @@ public final class ClientSession {
     }
 
     func opened() {
+        spokenInTurn.removeAll()
+        activeTaskID = nil
         let displays = Displays.all().map(Displays.info)
         let create = SessionCreate(displays: displays, mode: config.mode, inputBackend: executor.inputBackend, targetApp: config.targetApp,
                                    capture: config.captureMode, confirmations: config.confirmations, capabilities: capabilities)
@@ -410,6 +419,7 @@ public final class ClientSession {
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false) {
         resumeInput()
+        spokenInTurn.removeAll()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
@@ -421,6 +431,7 @@ public final class ClientSession {
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        spokenInTurn.removeAll()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
@@ -706,6 +717,11 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                let terminal = t.state == "done" || t.state == "stopped"
+                if t.state == "active" || (!terminal && t.task_id != activeTaskID) {
+                    activeTaskID = t.task_id
+                    spokenInTurn.removeAll()
+                }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 events.task(t)
             }
@@ -794,10 +810,19 @@ public final class ClientSession {
                            clip: inkClip(m)))
     }
 
+    /// Speak cleaned text when spoken replies are enabled, Live is off, and not duplicate in this turn.
+    func speakTextIfNeeded(_ text: String) {
+        guard live == nil, !stopped, let spoken = AnswerText.forSpeech(text) else { return }
+        if let key = AnswerText.normalizedKey(fromCleaned: spoken) {
+            guard spokenInTurn.insert(key).inserted else { return }
+        }
+        speaker?.speak(spoken)
+    }
+
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        speakTextIfNeeded(text)
         events.say(text)
     }
 
@@ -877,6 +902,9 @@ public final class ClientSession {
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
+            if spec.shape == .answer, let text = spec.text, generation == ticket {
+                speakTextIfNeeded(text)
+            }
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
             return
         }
@@ -950,6 +978,9 @@ public final class ClientSession {
                 self.events.guide(GuideMark(kind: spec.shape.rawValue,
                                             point: spec.shape == .arrow || spec.shape == .line ? place.points.last : place.anchor,
                                             rect: place.rect, label: spec.text))
+                if spec.shape == .answer, let text = spec.text {
+                    self.speakTextIfNeeded(text)
+                }
                 done(ExecOutcome(ok: true, via: "overlay", postedAt: self.clock.now(), cursor: place.anchor))
             }
         }

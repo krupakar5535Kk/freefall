@@ -156,6 +156,23 @@ import Testing
         #expect("abc".prefixScalars(5) == "abc" && "abc".prefixScalars(2) == "ab")
     }
 
+    @Test func speechTextStripsMarkdownWhileKeepingStructureReadable() {
+        #expect(AnswerText.forSpeech("  \n--- \n ") == nil)
+        let md = """
+        ## Safari Window
+        #### Subheading Detail
+        > Quoted callout
+
+        1. Click **Bookmarks** in `View` or open [Help](https://example.com).
+        - Keep snake_case_id and 3 * 4 and **$100** readable.
+        """
+        let cleaned = AnswerText.forSpeech(md)
+        #expect(cleaned == "Safari Window\nSubheading Detail\nQuoted callout\n1. Click Bookmarks in View or open Help.\nKeep snake_case_id and 3 * 4 and $100 readable.")
+        #expect(AnswerText.speechDedupeKey("## Safari") == AnswerText.speechDedupeKey("**safari**"))
+        #expect(AnswerText.forSpeech("Use `snake_case` and `**raw**`") == "Use snake_case and raw")
+        #expect(AnswerText.forSpeech("hi\u{202E}there\u{200B}") == "hithere")
+    }
+
 
     // MARK: Memory file
 

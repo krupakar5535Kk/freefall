@@ -149,4 +149,117 @@ public enum AnswerText {
         let q = t.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         return "type \"\(q)\""
     }
+
+    /// Plain text formatted for spoken TTS replies: strips Markdown headings,
+    /// emphasis delimiters, code fences, link URLs, rules, and control characters
+    /// while keeping numbered steps and structure readable. Returns nil when empty.
+    public static func forSpeech(_ text: String) -> String? {
+        let safe = preprocessSpeechLines(stripControlChars(text))
+        guard !safe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        var spokenBlocks: [String] = []
+        for block in AnswerBlock.parse(safe) {
+            let line: String
+            switch block {
+            case .heading(_, let t), .paragraph(let t), .bullet(let t):
+                line = cleanInlineMarkdown(t)
+            case .numbered(let n, let t):
+                let body = cleanInlineMarkdown(t)
+                line = body.isEmpty ? "" : "\(n). \(body)"
+            case .code(let t):
+                line = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            case .rule:
+                line = ""
+            }
+            if !line.isEmpty { spokenBlocks.append(line) }
+        }
+        let joined = spokenBlocks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// Normalized key for suppressing duplicate `answer` / `say` speech within one turn.
+    public static func speechDedupeKey(_ text: String) -> String? {
+        guard let speech = forSpeech(text) else { return nil }
+        return normalizedKey(fromCleaned: speech)
+    }
+
+    public static func normalizedKey(fromCleaned speech: String) -> String? {
+        let collapsed = speech
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.isEmpty ? nil : collapsed
+    }
+
+    /// Normalize Markdown headings level 4–6 and blockquotes outside code fences so
+    /// `AnswerBlock.parse` handles them without leaking raw `#` or `>` characters into speech.
+    private static func preprocessSpeechLines(_ text: String) -> String {
+        var inCode = false
+        return text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+            .map { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") {
+                    inCode.toggle()
+                    return raw
+                }
+                if inCode { return raw }
+                if let range = trimmed.range(of: #"^#{4,6}\s+"#, options: .regularExpression) {
+                    return "### " + String(trimmed[range.upperBound...])
+                }
+                if let range = trimmed.range(of: #"^(?:>\s*)+"#, options: .regularExpression) {
+                    return String(trimmed[range.upperBound...])
+                }
+                return raw
+            }
+            .joined(separator: "\n")
+    }
+
+    private static func stripControlChars(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                scalars.append(scalar)
+                continue
+            }
+            let cat = scalar.properties.generalCategory
+            if cat != .control && cat != .format { scalars.append(scalar) }
+        }
+        return String(scalars)
+    }
+
+    private static let speechMarkdownPatterns: [String] = [
+        #"!\[([^\]]*)\]\([^)\n]+\)"#,
+        #"\[([^\]]+)\]\([^)\n]+\)"#,
+        #"`([^`\n]+)`"#,
+        #"\*\*([^*\n]+)\*\*"#,
+        #"__([^_\n]+)__"#,
+        #"~~([^~\n]+)~~"#,
+        #"(?:^|(?<=[\s(\["']))\*([^*\s][^*\n]*?)\*(?=$|[\s.,!?;:\])"'])"#,
+        #"(?:^|(?<=[\s(\["']))_([^_\s][^_\n]*?)_(?=$|[\s.,!?;:\])"'])"#,
+    ]
+
+    private static func cleanInlineMarkdown(_ raw: String) -> String {
+        var current = raw
+        for pattern in speechMarkdownPatterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for _ in 0..<4 {
+                let ns = current as NSString
+                let matches = regex.matches(in: current, range: NSRange(location: 0, length: ns.length))
+                guard !matches.isEmpty else { break }
+                let mutable = NSMutableString(string: current)
+                for m in matches.reversed() where m.numberOfRanges > 1 {
+                    let inner = ns.substring(with: m.range(at: 1))
+                    mutable.replaceCharacters(in: m.range, with: inner)
+                }
+                current = mutable as String
+            }
+        }
+        return current
+            .components(separatedBy: CharacterSet(charactersIn: " \t"))
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }

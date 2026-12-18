@@ -253,7 +253,7 @@ final class AppState: ObservableObject {
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        session?.setSpeech(quietSessions ? nil : speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
@@ -336,6 +336,8 @@ final class AppState: ObservableObject {
     /// Passive Ollama discovery results for Local provider selection (never mutates defaults).
     @Published var localDiscovery: LocalModels.Discovery?
     @Published var checkingLocalModels = false
+    /// Passive reachability status of the separately run Whisper server at 127.0.0.1:8178.
+    @Published var localWhisperStatus: LocalWhisperStatus.State = .unchecked
     /// The onboarding page a first run left off on (`OnboardingStep.key`), so a
     /// relaunch (macOS asks to quit and reopen after Screen Recording) resumes there.
     var onboardingResumeStep: String? {
@@ -719,6 +721,22 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.checkingLocalModels = false
             self.localDiscovery = discovery
+        }
+    }
+
+    lazy var checkLocalWhisper: (@escaping (LocalWhisperStatus.State) -> Void) -> Void = { done in
+        Task {
+            let result = await LocalWhisperStatus.check()
+            await MainActor.run { done(result) }
+        }
+    }
+
+    /// Passively checks `127.0.0.1:8178` without starting Whisper or downloading models.
+    func refreshLocalWhisperStatus() {
+        guard localWhisperStatus != .checking else { return }
+        localWhisperStatus = .checking
+        checkLocalWhisper { [weak self] status in
+            self?.localWhisperStatus = status
         }
     }
 

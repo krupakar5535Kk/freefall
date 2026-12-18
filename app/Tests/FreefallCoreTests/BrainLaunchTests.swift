@@ -143,7 +143,10 @@ import Testing
         #expect(BrainLaunch.Voice(language: "xx").serveArguments == [])
         #expect(BrainLaunch.Voice.localURL.hasPrefix("http://127.0.0.1:"))
         let codes = BrainLaunch.Voice.languages.map(\.code)
-        for c in ["es", "fr", "de", "pt", "ar", "hi", "zh", "ja", "ko", "ru"] { #expect(codes.contains(c)) }
+        for c in ["en", "es", "fr", "de", "pt", "ar", "hi", "te", "zh", "ja", "ko", "ru"] { #expect(codes.contains(c)) }
+        #expect(BrainLaunch.Voice.languages.contains { $0.code == "te" && $0.name == "Telugu" })
+        #expect(BrainLaunch.Voice(local: true, language: "te").serveArguments == ["--stt", "whisper-local", "--stt-language", "te"])
+        #expect(BrainLaunch.Voice(local: true, language: "en").serveArguments == ["--stt", "whisper-local", "--stt-language", "en"])
         let cmd = try BrainLaunch.command(
             install: .init(python: "/x/.venv/bin/python", root: "/x"), bundlePath: app, uvCandidates: [],
             host: "127.0.0.1", port: 8765, providerSpec: "fake:demo",

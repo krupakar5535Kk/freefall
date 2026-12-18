@@ -30,7 +30,7 @@ from typing import Protocol
 
 import httpx
 
-from ..config import Config, split_spec
+from ..config import LOCAL_STT_TIMEOUT_S, Config, split_spec
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalTranscription, is_local
 
@@ -47,6 +47,7 @@ LANGUAGES = {
     "pt": "Portuguese",
     "ar": "Arabic",
     "hi": "Hindi",
+    "te": "Telugu",
     "zh": "Chinese",
     "ja": "Japanese",
     "ko": "Korean",
@@ -250,9 +251,17 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        language: str = "",
+        timeout_s: float = LOCAL_STT_TIMEOUT_S,
+    ):
+        if isinstance(timeout_s, bool) or timeout_s <= 0 or not math.isfinite(timeout_s):
+            raise ValueError("local STT timeout_s must be positive and finite")
         super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
-        self.timeout_s = timeout_s
+        self.timeout_s = float(timeout_s)
 
     @property
     def key_missing(self) -> bool:
@@ -274,6 +283,11 @@ class LocalWhisper(OpenAITranscription):
         try:
             async with self._client() as c:
                 resp = await c.post(url, data=data, files={"file": ("audio.wav", wav, "audio/wav")})
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                f"local speech-to-text timed out after {self.timeout_s:g}s at {self.base_url} "
+                f"({type(exc).__name__}). Pick a spoken language in Settings > Voice or raise stt_local_timeout_s"
+            ) from exc
         except httpx.TransportError as exc:
             raise RuntimeError(
                 f"no local speech-to-text server answers at {self.base_url} ({type(exc).__name__}). "
@@ -389,7 +403,8 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
+        timeout_s = getattr(config, "stt_local_timeout_s", LOCAL_STT_TIMEOUT_S)
+        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language, timeout_s=timeout_s)
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":

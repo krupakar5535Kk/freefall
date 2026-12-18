@@ -171,6 +171,7 @@ DRIVE_MAX_TURNS = 10
 DEFAULT_MAX_SECONDS = 120.0
 LOCAL_READ_TIMEOUT_S = 180.0
 LOCAL_MAX_SECONDS = 240.0
+LOCAL_STT_TIMEOUT_S = 120.0
 
 
 def is_local_provider(spec: str, config: "Config | None" = None) -> bool:
@@ -252,6 +253,9 @@ class Config:
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
     # = detect. Sent to the transcription call and named in the planner prompt.
     stt_language: str = ""
+    # HTTP timeout in seconds for the local Whisper server (whisper-local).
+    # Long enough for slower Intel CPU inference while still bounding hangs.
+    stt_local_timeout_s: float = LOCAL_STT_TIMEOUT_S
     partial_every_s: float = 1.0
     # Start transcribing in the pause before push to talk is released (or the
     # VAD closes an utterance), so the transcript is ready sooner
@@ -529,6 +533,10 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raise ConfigError("local_timeout_s must be positive (check FREEFALL_LOCAL_TIMEOUT_S or the config file)")
     if cfg.local_max_seconds <= 0 or not math.isfinite(cfg.local_max_seconds):
         raise ConfigError("local_max_seconds must be positive (check FREEFALL_LOCAL_MAX_SECONDS or the config file)")
+    if cfg.stt_local_timeout_s <= 0 or not math.isfinite(cfg.stt_local_timeout_s):
+        raise ConfigError(
+            "stt_local_timeout_s must be positive (check FREEFALL_STT_LOCAL_TIMEOUT_S or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

@@ -395,6 +395,14 @@ struct SettingsView: View {
 
     @ViewState var microphoneList: [AudioInputDevice] = []
 
+    private var whisperStatusColor: Color {
+        switch state.localWhisperStatus {
+        case .running: return P.landed
+        case .unavailable: return P.hold
+        case .unchecked, .checking: return P.ink3
+        }
+    }
+
     var voice: some View {
         Form {
             Section(header: FormHeader("Voice")) {
@@ -418,6 +426,23 @@ struct SettingsView: View {
                             .font(T.callout).foregroundStyle(P.ink2)
                     }
                 }
+                LabeledContent("Whisper server") {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(whisperStatusColor)
+                            .frame(width: 7, height: 7)
+                        Text(state.localWhisperStatus.summary)
+                            .font(T.callout)
+                            .foregroundStyle(state.localWhisperStatus == .running ? P.ink : P.ink2)
+                        Button(state.localWhisperStatus == .checking ? "Checking…" : "Refresh") {
+                            state.refreshLocalWhisperStatus()
+                        }
+                        .buttonStyle(LinkButton())
+                        .disabled(state.localWhisperStatus == .checking)
+                    }
+                }
+                Text("Whisper must be started separately on 127.0.0.1:8178 (loopback only). Freefall never starts it or downloads models automatically.")
+                    .font(T.callout).foregroundStyle(P.ink2)
                 Picker("Language", selection: Binding(get: { state.voiceLanguage }, set: { code in
                     state.voiceLanguage = code
                     state.brainSettingsChanged()
@@ -427,6 +452,7 @@ struct SettingsView: View {
                 Text("The language you speak. It goes to speech to text and tells the model how to read your request. Applies to the brain Freefall starts.")
                     .font(T.callout).foregroundStyle(P.ink2)
             }
+            .onAppear { state.refreshLocalWhisperStatus() }
             SpeechRecognitionSection(state: state)
             Section(header: FormHeader("Spoken replies")) {
                 Toggle(isOn: $state.voiceOn) {
