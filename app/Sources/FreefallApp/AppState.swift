@@ -280,7 +280,13 @@ final class AppState: ObservableObject {
             if companion.talk != oldValue.talk || companion.stop != oldValue.stop || companion.open != oldValue.open {
                 shortcutsChanged?()
             }
-            if companion.memoryEnabled != oldValue.memoryEnabled { sendMemory() }
+            if companion.memoryEnabled != oldValue.memoryEnabled {
+                if companion.memoryEnabled && memoryContext.isEmpty && session != nil {
+                    connect()
+                } else {
+                    sendMemory()
+                }
+            }
         }
     }
     /// Set by the app delegate: re-register the global shortcuts.
@@ -764,6 +770,7 @@ final class AppState: ObservableObject {
         overlay.setVisibleToCapture(letModelSeeFreefall)
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
+        cfg.memoryEnabled = companion.memoryEnabled
         cfg.speakLive = liveVoice
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
@@ -773,6 +780,7 @@ final class AppState: ObservableObject {
             cfg.blankFrames = true
             cfg.inputTap = false
             cfg.flyToTargets = false
+            cfg.memoryEnabled = false
             cfg.speakLive = false
             cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
             cfg.speechKey = { nil }
@@ -793,7 +801,9 @@ final class AppState: ObservableObject {
             self.brainSession = created.session
             self.brainReportsVoiceLocal = created.voice_local
             self.rememberedTaskIDs.removeAll()
-            self.sendMemory()  // before any queued request, so its plan gets it
+            if !self.companion.memoryEnabled || !self.memoryContext.isEmpty {
+                self.sendMemory()  // before any queued request, so its plan gets it
+            }
             let queued = self.pendingText
             self.pendingText.removeAll()
             queued.forEach { self.session?.sendText($0.text, replay: $0.replay) }

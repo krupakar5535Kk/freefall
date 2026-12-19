@@ -3,13 +3,43 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote_plus, unquote, urlsplit
 
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 # Never infer a web address from an absolute path or an application suffix.
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I | re.ASCII)
+KNOWN_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "wikipedia": "https://en.wikipedia.org",
+    "reddit": "https://www.reddit.com",
+}
+_SEARCH_ENGINES: dict[str, str] = {
+    "google": "https://www.google.com/search?q=",
+    "youtube": "https://www.youtube.com/results?search_query=",
+}
+_UNSAFE_QUERY = re.compile(
+    r"(?:\$\(|`|&&|\|\||[;\r\n\0\\]|<\s*script\b|(?:javascript|vbscript|data|file):)",
+    re.I,
+)
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
 INVALID = "open_invalid_url: check the address and encode spaces as %20"
+
+
+def search_url(query: str, *, engine: str = "google", max_chars: int = 200) -> str | None:
+    """Build a safe HTTPS search URL for `query`, or None if unsafe or too long."""
+    prefix = _SEARCH_ENGINES.get(engine.lower())
+    if prefix is None or not isinstance(query, str):
+        return None
+    q = " ".join(query.strip().split())
+    if not q or not q.isprintable() or _UNSAFE_QUERY.search(q):
+        return None
+    url = prefix + quote_plus(q)
+    if len(url) > max_chars or link_error(url) is not None:
+        return None
+    return url
 
 
 def instant_link(name: str) -> str | None:

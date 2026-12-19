@@ -19,8 +19,8 @@ import Testing
     let home = "/Homes/me"
     let folders: Set<String> = ["/Homes/me", "/Homes/me/Downloads", "/Homes/me/Desktop", "/Homes/me/Projects", "/Applications"]
     let apps: [String: [String]] = [
-        "/Applications": ["Safari.app", "Visual Studio Code.app", "Notes.txt"],
-        "/System/Applications": ["System Settings.app", "Notes.app"],
+        "/Applications": ["Safari.app", "Visual Studio Code.app", "Google Chrome.app", "Notes.txt"],
+        "/System/Applications": ["System Settings.app", "Notes.app", "iTerm.app"],
         "/System/Applications/Utilities": ["Terminal.app"],
     ]
 
@@ -42,6 +42,24 @@ import Testing
         #expect(resolve("Notes") == .app(path: "/System/Applications/Notes.app"))  // never Notes.txt
     }
 
+    @Test func resolvesUnambiguousAppAliasesAndExactMatchWinsFirst() {
+        #expect(resolve("Chrome") == .app(path: "/Applications/Google Chrome.app"))
+        #expect(resolve("chrome.app") == .app(path: "/Applications/Google Chrome.app"))
+        #expect(resolve("VS Code") == .app(path: "/Applications/Visual Studio Code.app"))
+        #expect(resolve("Code") == .app(path: "/Applications/Visual Studio Code.app"))
+        #expect(resolve("Term") == nil)  // never guesses ambiguously between Terminal and iTerm
+
+        // Exact <name>.app must always win before alias fallback.
+        let withExactCode: [String: [String]] = ["/Applications": ["Code.app", "Visual Studio Code.app"]]
+        let exactHit = OpenTarget.resolve("Code", home: home, isFolder: { folders.contains($0) }, list: { withExactCode[$0] ?? [] })
+        #expect(exactHit == .app(path: "/Applications/Code.app"))
+
+        // If two candidate aliases both exist simultaneously, treat as ambiguous (nil).
+        let bothSettings: [String: [String]] = ["/Applications": ["System Settings.app", "System Preferences.app"]]
+        let ambig = OpenTarget.resolve("Settings", home: home, isFolder: { folders.contains($0) }, list: { bothSettings[$0] ?? [] })
+        #expect(ambig == nil)
+    }
+
     @Test func refusesFilesMissingThingsAndTraversal() {
         #expect(resolve("Nonexistent") == nil)
         #expect(resolve("") == nil)
@@ -50,5 +68,17 @@ import Testing
         #expect(resolve("~/Downloads/../Desktop") == .folder(path: "/Homes/me/Desktop"))
         #expect(resolve("Utilities/Terminal") == nil)  // app names have no slash
         #expect(resolve("~someone") == nil)
+    }
+
+    @Test func identifiesKnownBrowserAppsCaseInsensitively() {
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Google Chrome.app"))
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Safari.app"))
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Brave Browser.app"))
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Microsoft Edge.app"))
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Firefox.app"))
+        #expect(OpenTarget.isKnownBrowserApp("/Applications/Arc.app"))
+        #expect(!OpenTarget.isKnownBrowserApp("/Applications/Notes.app"))
+        #expect(!OpenTarget.isKnownBrowserApp("/Applications/Visual Studio Code.app"))
+        #expect(!OpenTarget.isKnownBrowserApp(""))
     }
 }

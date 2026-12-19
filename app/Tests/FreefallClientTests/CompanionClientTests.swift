@@ -190,4 +190,11 @@ final class FakeInputs: AudioInputListing {
         let mic = MicStreamer()
         #expect(mic.deviceID == nil && !mic.running)  // default device, never opened here
     }
+
+    @Test func memoryCapabilityReflectsConfig() {
+        var cfg = SessionConfig()
+        #expect(!ClientSession(config: cfg).capabilities.contains("memory"))
+        cfg.memoryEnabled = true
+        #expect(ClientSession(config: cfg).capabilities.contains("memory"))
+    }
 }

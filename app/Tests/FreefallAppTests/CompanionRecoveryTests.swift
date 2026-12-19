@@ -105,4 +105,53 @@ struct CompanionRecoveryTests {
         s.handle(try Envelope(type: EventType.error, ts: 0, data: JSONValue.from(ErrorEvent(code: "audio_empty", message: "No audio: hold the talk keys"))))
         #expect(state.answer == "The invoice total is 120 EUR." && !state.answerIsProblem)
     }
+
+    @Test func memoryCapabilityFollowsCompanionSettingOnConnectAndToggle() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("freefall-memory-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let suite = "ai.freefall.app.companion-memory-tests-\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+
+        let state = AppState(store: store, memory: MemoryStore(directory: tempDir))
+        state.companion.memoryEnabled = true
+        #expect(state.memory.context().isEmpty)
+
+        var s = ClientSession(config: {
+            var cfg = SessionConfig()
+            cfg.memoryEnabled = state.companion.memoryEnabled
+            return cfg
+        }())
+        state.session = s
+        state.wire(s)
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+
+        // With empty memory notes and memoryEnabled = true, connect sends "memory"
+        // in session capabilities and does not wipe in-session history via memory.set "".
+        #expect(s.capabilities.contains("memory"))
+        s.events.connected(SessionCreated(session: "s1"))
+        #expect(sent.isEmpty)
+
+        // Turning memory off clears brain session memory and history immediately.
+        state.companion.memoryEnabled = false
+        #expect(sent.map(\.type) == [EventType.memorySet])
+        #expect(sent.last?.data["text"]?.string == "")
+
+        // Reconnecting with memoryEnabled = false omits "memory" capability and pushes "".
+        var offCfg = SessionConfig()
+        offCfg.memoryEnabled = state.companion.memoryEnabled
+        s = ClientSession(config: offCfg)
+        state.session = s
+        state.wire(s)
+        sent.removeAll()
+        s.connection.sentTap = { sent.append($0) }
+        #expect(!s.capabilities.contains("memory"))
+        s.events.connected(SessionCreated(session: "s2"))
+        #expect(sent.map(\.type) == [EventType.memorySet])
+        #expect(sent.last?.data["text"]?.string == "")
+    }
 }

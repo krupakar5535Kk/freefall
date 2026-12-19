@@ -69,6 +69,8 @@ public final class Executor {
     let ownPID = ProcessInfo.processInfo.processIdentifier
     /// Where the last pid-targeted command went (keyboard follows the last click).
     public private(set) var lastPID: pid_t?
+    /// Last known web browser `.app` URL explicitly opened through `open` in this session.
+    public private(set) var lastOpenedBrowserURL: URL?
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
     /// OS events actually posted (not planned), for proofs and tests.
@@ -554,51 +556,85 @@ public final class Executor {
             var dir: ObjCBool = false
             return fm.fileExists(atPath: p, isDirectory: &dir) && dir.boolValue && !NSWorkspace.shared.isFilePackage(atPath: p)
         }
-        if let t = OpenTarget.resolve(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder,
-                                      list: { (try? fm.contentsOfDirectory(atPath: $0)) ?? [] }) {
-            return t
-        }
-        if !name.hasPrefix("/"), !name.hasPrefix("~"), let url = Apps.find(name)?.bundleURL { return .app(path: url.path) }
-        return ApplicationNames.installed(name)
+        return ApplicationNames.resolveApp(name, home: fm.homeDirectoryForCurrentUser.path, isFolder: isFolder)
     }
 
     /// Opens the app (NSWorkspace) or the folder (in Finder). `activate`:
     /// bring it forward (drive); background opens without taking focus.
     /// Returns an error string or nil. Replaceable in tests.
+    private static let transientLinkOpenOSStatusCodes: Set<Int> = [-50, -600, -1712]
+
+    static func isTransientLinkOpenError(_ error: NSError?) -> Bool {
+        var current: NSError? = error
+        while let err = current {
+            if err.domain == NSOSStatusErrorDomain && transientLinkOpenOSStatusCodes.contains(err.code) {
+                return true
+            }
+            current = err.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
+    }
+
+    /// Run a `.link` open attempt and retry once after a brief delay on transient cold-init errors.
+    public static func performLinkOpenWithRetry(
+        retryDelay: TimeInterval = 0.4,
+        sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        attempt: () -> (timedOut: Bool, error: NSError?)
+    ) -> String? {
+        let first = attempt()
+        if first.timedOut { return "open_timeout" }
+        guard let firstErr = first.error else { return nil }
+        guard isTransientLinkOpenError(firstErr) else { return "open_failed" }
+        if retryDelay > 0 { sleep(retryDelay) }
+        let second = attempt()
+        if second.timedOut { return "open_timeout" }
+        return second.error == nil ? nil : "open_failed"
+    }
+
     public var performOpen: (OpenTarget, Bool) -> String? = { target, activate in
         let ws = NSWorkspace.shared
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
-        let done = DispatchSemaphore(value: 0)
-        var failed = false
         switch target {
         case .link(let url, let browser):
-            if let browser {
-                ws.open([url], withApplicationAt: browser, configuration: cfg) { _, e in
-                    failed = e != nil
+            return Executor.performLinkOpenWithRetry {
+                let done = DispatchSemaphore(value: 0)
+                var openError: NSError?
+                let onOpen: (NSRunningApplication?, (any Error)?) -> Void = { _, e in
+                    openError = e as NSError?
                     done.signal()
                 }
-            } else {
-                ws.open(url, configuration: cfg) { _, e in
-                    failed = e != nil
-                    done.signal()
+                if let browser {
+                    ws.open([url], withApplicationAt: browser, configuration: cfg, completionHandler: onOpen)
+                } else {
+                    ws.open(url, configuration: cfg, completionHandler: onOpen)
                 }
+                if done.wait(timeout: .now() + 5) == .timedOut {
+                    return (timedOut: true, error: nil)
+                }
+                return (timedOut: false, error: openError)
             }
         case .app(let path):
+            let done = DispatchSemaphore(value: 0)
+            var failed = false
             ws.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, e in
                 failed = e != nil
                 done.signal()
             }
+            if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+            return failed ? "open_failed" : nil
         case .folder(let path):
             // Finder, never the folder's default handler: a folder only ever shows in Finder.
             guard let finder = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else { return "open_failed" }
+            let done = DispatchSemaphore(value: 0)
+            var failed = false
             ws.open([URL(fileURLWithPath: path, isDirectory: true)], withApplicationAt: finder, configuration: cfg) { _, e in
                 failed = e != nil
                 done.signal()
             }
+            if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
+            return failed ? "open_failed" : nil
         }
-        if done.wait(timeout: .now() + 5) == .timedOut { return "open_timeout" }
-        return failed ? "open_failed" : nil
     }
 
     /// Set by the session. Missing capture identity must never select a default browser.
@@ -631,6 +667,8 @@ public final class Executor {
                         return fail("off_target_app")
                     }
                     browser = app
+                } else if url.scheme?.lowercased() != "mailto" {
+                    browser = lastOpenedBrowserURL
                 }
                 target = .link(url: url, browser: browser)
             } else {
@@ -658,6 +696,9 @@ public final class Executor {
         }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
+        if case .app(let path) = target, OpenTarget.isKnownBrowserApp(path) {
+            lastOpenedBrowserURL = URL(fileURLWithPath: (path as NSString).standardizingPath)
+        }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
         // "Safari"` came back as no_target_app, or went to the app used before.

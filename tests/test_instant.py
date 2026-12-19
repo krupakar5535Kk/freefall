@@ -310,7 +310,7 @@ class NoNetwork:
 
 
 @asynccontextmanager
-async def client(mode="dry-run", **cfg):
+async def client(mode="dry-run", modes=None, **cfg):
     # A real provider and decider spec with no key set: instant commands must
     # not need either.
     config = Config(**{"provider": "openai:gpt-6-luna", "decider": "openai:gpt-6-luna", "stt": "fake:search", **cfg})
@@ -321,7 +321,7 @@ async def client(mode="dry-run", **cfg):
                 ws,
                 "session.create",
                 mode=mode,
-                modes=["dry-run", "background", "drive"],
+                modes=modes or ["dry-run", "background", "drive"],
                 drive_consent=True,
                 displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
             )
@@ -508,3 +508,373 @@ def test_unmatched_text_still_goes_to_the_model(monkeypatch):
 
     asyncio.run(run())
     assert built == ["openai:gpt-6-luna", "openai:gpt-6-luna"]
+
+
+# ------------------------------------------- browser search, chrome & tenglish
+@pytest.mark.parametrize(
+    "text, expected_lines",
+    [
+        ("open Chrome", ['open "Google Chrome"']),
+        ("open Google Chrome", ['open "Google Chrome"']),
+        ("open YouTube", ['open "https://www.youtube.com"']),
+        ("open the YouTube app", ['open "YouTube"']),
+        ("open Chrome and open YouTube", ['open "Google Chrome"', 'open "https://www.youtube.com"']),
+        (
+            "open Chrome and search YouTube and open it",
+            ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+        ),
+        (
+            "open Chrome and search YouTube",
+            ['open "Google Chrome"', 'open "https://www.google.com/search?q=YouTube"'],
+        ),
+        (
+            "open Chrome and search Java on YouTube",
+            ['open "Google Chrome"', 'open "https://www.youtube.com/results?search_query=Java"'],
+        ),
+        (
+            "open Chrome and open YouTube and search what is Java",
+            ['open "Google Chrome"', 'open "https://www.youtube.com/results?search_query=what+is+Java"'],
+        ),
+        ("search what is Java", ['open "https://www.google.com/search?q=what+is+Java"']),
+        ("search for C++ programming", ['open "https://www.google.com/search?q=C%2B%2B+programming"']),
+        ("search what is Java on Google", ['open "https://www.google.com/search?q=what+is+Java"']),
+        ("search Java on YouTube", ['open "https://www.youtube.com/results?search_query=Java"']),
+        ("search YouTube for what is Java", ['open "https://www.youtube.com/results?search_query=what+is+Java"']),
+        ("open YouTube and search what is Java", ['open "https://www.youtube.com/results?search_query=what+is+Java"']),
+        ("search తెలుగు పాటలు", ['open "https://www.google.com/search?q=%E0%B0%A4%E0%B1%86%E0%B0%B2%E0%B1%81%E0%B0%97%E0%B1%81+%E0%B0%AA%E0%B0%BE%E0%B0%9F%E0%B0%B2%E0%B1%81"']),
+        ("chrome open chey", ['open "Google Chrome"']),
+        ("youtube open chey", ['open "https://www.youtube.com"']),
+        ("please chrome open cheyandi.", ['open "Google Chrome"']),
+    ],
+)
+def test_browser_search_and_compound_workflows_macos(monkeypatch, text, expected_lines):
+    as_brain_host(monkeypatch, "macos")
+    m = instant.match(text, platform="macos")
+    assert m is not None and m.kind == "open"
+    lines = instant.plan(m, 1280, 800)
+    assert lines == expected_lines
+    gate = SafetyGate(platform="macos")
+    for line in lines:
+        cmd = parse_line(line, width=1280, height=800)
+        assert isinstance(cmd, Command) and gate.needs_risk_check(cmd)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "open my project and find the error",
+        "open Chrome and click Settings",
+        "open Chrome and close it",
+        "open Safari and search for kites",
+        "open settings and turn on dark mode",
+        "open example.com and find the docs",
+        "open YouTube and click sign in",
+        "search",
+        "search for",
+        "search this page for pricing",
+        "search in this document",
+        "search my files for report",
+        "search Python on YouTube and open the first video",
+        "search for the bug and click apply",
+        "search javascript:alert(1)",
+        "search Java; rm -rf /",
+        "search `whoami`",
+        "search $(id)",
+        "open Chrome && rm -rf /",
+        "chrome open chesi youtube lo java video play chey",
+        "search " + "a" * 220,
+    ],
+)
+def test_open_ended_ambiguous_and_injection_queries_do_not_route_to_search(text):
+    assert instant.match(text, platform="macos") is None, text
+
+
+def test_unknown_single_app_open_stays_literal_for_client_check():
+    assert instant.match("open Term", platform="macos") == instant.Intent("open", text="Term")
+
+
+def test_search_this_page_stays_shortcut_in_browser_and_none_outside():
+    assert instant.match("search on this page", platform="macos", app="Google Chrome") == instant.Intent(
+        "press", keys=("cmd", "f")
+    )
+    assert instant.match("search on this page", platform="macos", app="Xcode") is None
+
+
+def test_follow_up_search_routes_to_youtube_only_after_preceding_youtube():
+    yt_hist = [('open Chrome and search YouTube and open it', 'open "Google Chrome" (ok); open "https://www.youtube.com" (ok)', True)]
+    assert instant.plan(instant.match("search what is Java", platform="macos", history=yt_hist), 640, 400) == [
+        'open "https://www.youtube.com/results?search_query=what+is+Java"'
+    ]
+    # Unrelated intervening task switches follow-up search back to Google.
+    other_hist = yt_hist + [('open GitHub', 'open "https://github.com" (ok)', True)]
+    assert instant.plan(instant.match("search what is Java", platform="macos", history=other_hist), 640, 400) == [
+        'open "https://www.google.com/search?q=what+is+Java"'
+    ]
+    # Failed / interrupted previous YouTube open does NOT route follow-up to YouTube.
+    failed_hist = [('open YouTube', 'not finished (stopped)', True)]
+    assert instant.plan(instant.match("search what is Java", platform="macos", history=failed_hist), 640, 400) == [
+        'open "https://www.google.com/search?q=what+is+Java"'
+    ]
+
+
+def test_compound_open_and_follow_up_wire_and_guide_refusal(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    NoNetwork(monkeypatch)
+
+    async def run():
+        # 1. Compound execution in background mode with Memory enabled records follow-up context.
+        async with client("background") as (ws, s):
+            await send(ws, "memory.set", text="Stated preferences: Chrome")
+            await send(ws, "input.text.append", text="open Chrome and search YouTube and open it")
+            c1 = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c1["line"] == 'open "Google Chrome"' and c1["mode"] == "background"
+            await ack(ws, c1)
+            c2 = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c2["line"] == 'open "https://www.youtube.com"' and c2["mode"] == "background"
+            await ack(ws, c2)
+            await until(ws, "task.updated", state="done", title="open Chrome and search YouTube and open it")
+            await until(ws, "computer.label.updated", label="Listening")
+            await asyncio.wait_for(s.job, 2)
+
+            # Follow-up search routes automatically to YouTube via session history.
+            await send(ws, "input.text.append", text="search what is Java")
+            c3 = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c3["line"] == 'open "https://www.youtube.com/results?search_query=what+is+Java"'
+            await ack(ws, c3)
+            await asyncio.wait_for(s.job, 2)
+
+            # Clearing memory clears follow-up history, falling back to Google search.
+            await send(ws, "memory.set", text="")
+            await send(ws, "input.text.append", text="search what is Java")
+            c4 = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c4["line"] == 'open "https://www.google.com/search?q=what+is+Java"'
+            await ack(ws, c4)
+            await asyncio.wait_for(s.job, 2)
+
+        # 2. Guide mode refuses instant open workflows before any client command is dispatched.
+        async with client("guide", modes=["dry-run", "background", "drive", "guide"]) as (ws, s):
+            await send(ws, "input.text.append", text="open Chrome and search YouTube and open it")
+            err = await until(ws, "error", code="instant")
+            assert "Guide mode never acts" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert not s.acted
+
+    asyncio.run(asyncio.wait_for(run(), 8))
+
+
+def test_raw_and_run_instant_stop_cleanly_before_and_during_dispatch(monkeypatch):
+    from freefall.decide.fake import FakeDecider
+    from freefall.server.session import Session
+
+    as_brain_host(monkeypatch, "macos")
+    NoNetwork(monkeypatch)
+
+    # 1. Pre-stopped killswitch before raw() runs step 1: no IndexError, nothing runs or remembers (ok).
+    async def run_pre_stopped():
+        async with client("background") as (ws, s):
+            await send(ws, "memory.set", text="x")
+            real_brain = Session.brain
+
+            def stopped_brain(self, *args, **kwargs):
+                b = real_brain(self, *args, **kwargs)
+                b.killswitch.trigger("pre-stopped")
+                return b
+
+            monkeypatch.setattr(Session, "brain", stopped_brain)
+            await send(ws, "input.text.append", text="open Chrome and search YouTube and open it")
+            err = await until(ws, "error", code="instant")
+            assert "stopped" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert not s.acted
+            assert s.history and s.history[-1][1] == "not finished (stopped)"
+            monkeypatch.setattr(Session, "brain", real_brain)
+            # Follow-up must NOT route to YouTube after a stopped task.
+            assert instant.plan(instant.match("search what is Java", platform="macos", history=s.history), 640, 400) == [
+                'open "https://www.google.com/search?q=what+is+Java"'
+            ]
+
+    # 2. Mid-confirm killswitch during step 1 confirmation breaks before step 2 for both 1- and 2-line batches.
+    async def run_mid_confirm_stop():
+        async with client("background") as (ws, s):
+            await send(ws, "memory.set", text="x")
+            real_brain = Session.brain
+            for phrase in ("open Chrome and search YouTube and open it", "open Chrome"):
+                dispatched = []
+
+                def hooked_brain(self, *args, dispatched=dispatched, **kwargs):
+                    b = real_brain(self, *args, **kwargs)
+                    b.gate.decider = FakeDecider({"risk": 4})
+
+                    async def stop_during_confirm(cmd, verdict, b=b):
+                        b.killswitch.trigger("user stopped")
+                        return True
+
+                    b.gate.confirm = stop_during_confirm
+                    orig_dispatch = b._dispatch
+
+                    async def track_dispatch(cmd, timing, frame, *a, orig_dispatch=orig_dispatch, dispatched=dispatched, **kw):
+                        dispatched.append(cmd.raw)
+                        return await orig_dispatch(cmd, timing, frame, *a, **kw)
+
+                    b._dispatch = track_dispatch
+                    return b
+
+                monkeypatch.setattr(Session, "brain", hooked_brain)
+                await send(ws, "input.text.append", text=phrase)
+                err = await until(ws, "error", code="instant")
+                assert "stopped" in err["message"]
+                await asyncio.wait_for(s.job, 2)
+                assert dispatched == ['open "Google Chrome"']
+                assert not s.acted
+                assert s.history[-1][1].startswith("not finished (stopped)")
+                assert "(ok)" not in s.history[-1][1]
+
+    asyncio.run(asyncio.wait_for(run_pre_stopped(), 5))
+    asyncio.run(asyncio.wait_for(run_mid_confirm_stop(), 5))
+
+
+def test_raw_confirm_declined_and_missing_timing_guard(monkeypatch):
+    from freefall.decide.fake import FakeDecider
+    from freefall.server.session import NoModel
+
+    as_brain_host(monkeypatch, "macos")
+    NoNetwork(monkeypatch)
+    monkeypatch.setattr("freefall.server.session.get_decider", lambda *_: FakeDecider({"risk": 4}))
+
+    # 3. Declining confirmation on step 1 prevents step 2 from dispatching over WebSocket.
+    async def run_declined():
+        async with client("background") as (ws, s):
+            await send(ws, "memory.set", text="x")
+            await send(ws, "input.text.append", text="open Chrome and search YouTube and open it")
+            req = await until(ws, "confirm.request")
+            assert "Google Chrome" in req["summary"]
+            await send(ws, "confirm.reply", confirm_id=req["confirm_id"], approved=False)
+            err = await until(ws, "error", code="instant")
+            assert "blocked by the safety gate" in err["message"]
+            await asyncio.wait_for(s.job, 2)
+            assert not s.acted
+            assert s.history[-1][1].startswith("not finished (stopped)")
+            assert "(ok)" not in s.history[-1][1]
+
+    # 4. Guard when len(self.timings) == before on step 2: breaks instead of reading step 1's timing.
+    async def run_no_new_timing_guard():
+        async with client("background") as (ws, s):
+            b = s.brain(decider="fake", model=NoModel())
+            b.gate.decider = FakeDecider({"risk": 0})
+            dispatched = []
+            orig_dispatch = b._dispatch
+
+            async def step2_drops_without_timing(cmd, timing, frame, *a, **kw):
+                dispatched.append(cmd.raw)
+                if len(dispatched) == 2:
+                    return
+                await orig_dispatch(cmd, timing, frame, *a, **kw)
+
+            async def fake_exec(cmd, frame):
+                from freefall.act.executor import ExecResult
+
+                return ExecResult(cmd)
+
+            b._dispatch = step2_drops_without_timing
+            b.executor.execute = fake_exec
+            await b.raw(['open "Google Chrome"', 'open "https://www.youtube.com"', 'open "https://www.google.com"'], stop_on_error=True)
+            assert dispatched == ['open "Google Chrome"', 'open "https://www.youtube.com"']
+            assert len(b.timings) == 1
+
+    asyncio.run(asyncio.wait_for(run_declined(), 5))
+    asyncio.run(asyncio.wait_for(run_no_new_timing_guard(), 5))
+
+
+def test_previous_opened_youtube_ignores_stopped_or_failed_outcomes():
+    assert not instant._previous_opened_youtube(
+        [("open Chrome and search YouTube and open it", 'not finished (open "Google Chrome" (ok); open "https://www.youtube.com" (stopped))', True)]
+    )
+    assert not instant._previous_opened_youtube([("open YouTube", "not finished (open failed)", True)])
+    assert not instant._previous_opened_youtube([("open YouTube", 'error: "open_failed"', True)])
+    assert not instant._previous_opened_youtube([("open YouTube", "open failed", True)])
+    assert instant._previous_opened_youtube(
+        [("open Chrome and search YouTube and open it", 'open "Google Chrome" (ok); open "https://www.youtube.com" (ok)', True)]
+    )
+
+
+def test_empty_memory_keeps_in_session_followups_only_when_memory_capability_enabled(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+
+    async def run_text(ws, text, expected_lines):
+        await send(ws, "input.text.append", text=text)
+        for expected in expected_lines:
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == expected
+            await ack(ws, cmd)
+        await until(ws, "task.updated", state="done", title=text)
+
+    @asynccontextmanager
+    async def open_session(hub, sock_path, caps):
+        before = set(hub.sessions)
+        async with ws_connection(hub.websocket, sock_path) as ws:
+            await send(
+                ws,
+                "session.create",
+                mode="background",
+                modes=["dry-run", "background", "drive"],
+                drive_consent=True,
+                capabilities=caps,
+                displays=[dict(id=7, width_pt=64, height_pt=48, scale=2, origin=[100, 50])],
+            )
+            await until(ws, "session.created")
+            await until(ws, "computer.label.updated", label="Listening")
+            await ws.send(frame())
+            await send(ws, "media.frame.meta", seq=17, display=7)
+            yield ws, next(iter(hub.sessions - before))
+
+    async def run():
+        # Part A: Memory enabled in app ("memory" capability) with empty memory.json ("")
+        hub = Hub(Config(provider="fake:demo"))
+        with socket_dir() as d:
+            async with open_session(hub, f"{d}/mem-on.sock", ["ax.query", "ax.elements", "memory"]) as (ws, s):
+                assert s.memory == "" and s.history_enabled is True
+
+                await run_text(
+                    ws,
+                    "open Chrome and search YouTube and open it",
+                    ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+                )
+                assert len(s.history) == 1 and "youtube.com" in s.history[-1][1].lower()
+
+                await run_text(
+                    ws,
+                    "search what is Java",
+                    ['open "https://www.youtube.com/results?search_query=what+is+Java"'],
+                )
+
+                # Opening Gmail resets YouTube follow-up context back to Google Search
+                await run_text(ws, "open Gmail", ['open "https://mail.google.com"'])
+                await run_text(ws, "search what is Java", ['open "https://www.google.com/search?q=what+is+Java"'])
+
+                # Turning Memory OFF / clearing it clears history and disables remembering
+                await send(ws, "memory.set", text="")
+                await asyncio.sleep(0.02)
+                assert s.history_enabled is False and s.history == []
+
+                await run_text(
+                    ws,
+                    "open Chrome and search YouTube and open it",
+                    ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+                )
+                assert s.history == []
+
+            # Part B: Memory disabled (no "memory" capability, empty memory.json)
+            async with open_session(hub, f"{d}/mem-off.sock", ["ax.query", "ax.elements"]) as (ws2, s2):
+                assert s2.history_enabled is False
+
+                await run_text(
+                    ws2,
+                    "open Chrome and search YouTube and open it",
+                    ['open "Google Chrome"', 'open "https://www.youtube.com"'],
+                )
+                assert s2.history == []
+
+                await run_text(ws2, "search what is Java", ['open "https://www.google.com/search?q=what+is+Java"'])
+                assert s2.history == []
+
+    asyncio.run(run())

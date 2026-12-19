@@ -61,4 +61,38 @@ enum ApplicationNames {
         guard hits.count == 1, let url = hits.first else { return nil }
         return .app(path: url.path)
     }
+
+    /// Resolve a target across exact filesystem/folder/running/bundle-metadata lookups
+    /// first, falling back to an unambiguous curated alias in `OpenTarget.appAliases`
+    /// only when every exact check returns nil.
+    static func resolveApp(
+        _ name: String,
+        home: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        isFolder: (String) -> Bool,
+        list: (String) -> [String] = { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] },
+        directories: [String] = OpenTarget.appDirectories(home: FileManager.default.homeDirectoryForCurrentUser.path),
+        runningURL: (String) -> URL? = { Apps.find($0)?.bundleURL }
+    ) -> OpenTarget? {
+        func exact(_ query: String) -> OpenTarget? {
+            if let target = OpenTarget.resolveExact(query, home: home, isFolder: isFolder, list: list,
+                                                    directories: directories) {
+                return target
+            }
+            let trimmed = query.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.hasPrefix("/"), !trimmed.hasPrefix("~") else { return nil }
+            if let url = runningURL(trimmed) { return .app(path: url.path) }
+            return installed(trimmed, directories: directories)
+        }
+        if let hit = exact(name) { return hit }
+        var hits: [OpenTarget] = []
+        var seen = Set<String>()
+        for candidate in OpenTarget.aliasCandidates(for: name) {
+            if let hit = exact(candidate),
+               case .app(let path) = hit,
+               seen.insert(URL(fileURLWithPath: path).standardizedFileURL.path).inserted {
+                hits.append(hit)
+            }
+        }
+        return hits.count == 1 ? hits[0] : nil
+    }
 }

@@ -162,4 +162,44 @@ import Testing
             #expect(opened.map(path) == (mode == .dryRun ? [] : [real(other)]))
         }
     }
+
+    @Test func aliasResolutionPreservesExactFirstAmbiguityAndModeSafety() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let chrome = try writeApp(in: dir, file: "Google Chrome", id: "com.google.Chrome", name: "Google Chrome")
+        let vscode = try writeApp(in: dir, file: "Visual Studio Code", id: "com.microsoft.VSCode", name: "Visual Studio Code")
+        try writeApp(in: dir, file: "Terminal", id: "com.apple.Terminal", name: "Terminal")
+        try writeApp(in: dir, file: "iTerm", id: "com.googlecode.iterm2", name: "iTerm")
+
+        func resolve(_ q: String) -> OpenTarget? {
+            ApplicationNames.resolveApp(q, home: dir.path, isFolder: { _ in false }, directories: [dir.path], runningURL: { _ in nil })
+        }
+
+        #expect(path(resolve("Chrome")) == real(chrome))
+        #expect(path(resolve("Google Chrome")) == real(chrome))
+        #expect(path(resolve("VS Code")) == real(vscode))
+        #expect(path(resolve("Code")) == real(vscode))
+        #expect(resolve("Term") == nil)
+
+        // Exact metadata match (CFBundleName = "Code") must beat alias ("Code" -> Visual Studio Code).
+        let exactCode = try writeApp(in: dir, file: "MyCustomEditor", id: "example.code", name: "Code")
+        #expect(path(resolve("Code")) == real(exactCode))
+
+        // Guide refuses alias open; DryRun resolves only; Background acts without performOpen leak.
+        for mode in [InputMode.guide, .dryRun, .background] {
+            let ex = Executor(mode: mode, poster: RecordingPoster())
+            ex.resolveOpen = { resolve($0) }
+            var opened: [OpenTarget] = []
+            ex.performOpen = { target, _ in opened.append(target); return nil }
+            ex.runningPID = { _ in nil }
+            let out = ex.open("Chrome")
+            if mode == .guide {
+                #expect(!out.ok && out.error == Executor.guideRefusal)
+            } else if mode == .dryRun {
+                #expect(out.ok && out.via == "dry-run" && opened.isEmpty)
+            } else {
+                #expect(out.ok && out.via == "workspace" && opened.map(path) == [real(chrome)])
+            }
+        }
+    }
 }

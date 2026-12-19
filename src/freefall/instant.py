@@ -31,12 +31,13 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from typing import Sequence
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
 from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
-from .open_links import instant_link, link_error
+from .open_links import KNOWN_SITES, instant_link, link_error, search_url
 
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
@@ -52,6 +53,45 @@ _TASKY = re.compile(
 )
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
+_MAC_APP_ALIASES = {
+    "chrome": "Google Chrome",
+    "chrome canary": "Google Chrome Canary",
+    "edge": "Microsoft Edge",
+    "brave": "Brave Browser",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "iterm": "iTerm",
+    "iterm2": "iTerm",
+    "sublime": "Sublime Text",
+}
+_TENGLISH_OPEN = re.compile(r"^(?:the |my )?([^ ]+(?: [^ ]+){0,3}) open (?:chey|cheyyi|cheyi|cheyandi)$", re.I)
+_COMPOUND_OPEN = re.compile(r"^open (?:the |my )?(.+?)(?: (?:app|application))? and (.+)$", re.I)
+_OPEN_AND_SEARCH_SITE = re.compile(r"^open (?:the )?(youtube|google) and search(?: for)? (.+)$", re.I)
+_SEARCH_ON_SITE = re.compile(
+    r"^(?:search(?: for)? (.+?) (?:on|in) (youtube|google)"
+    r"|search (youtube|google) for (.+)"
+    r"|(?:on|in) (youtube|google)[,:]? search(?: for)? (.+))$",
+    re.I,
+)
+_SEARCH_WEB = re.compile(r"^search(?:\s+for(?:\s+(.*))?|\s+(.+))$", re.I)
+_TAIL_OPEN_SITE = re.compile(
+    r"^(?:(?:open|go to|visit|launch) (?:the )?(\S+)|search(?: for)? (\S+) and open it)$",
+    re.I,
+)
+_TAIL_SITE_SEARCH = re.compile(
+    r"^(?:search(?: for)? (.+?) (?:on|in) (youtube|google)"
+    r"|search (youtube|google) for (.+)"
+    r"|open (?:the )?(youtube|google) and search(?: for)? (.+))$",
+    re.I,
+)
+_DESK_SEARCH_GUARD = re.compile(
+    r"(?:\b(?:(?:on|in)\s+)?(?:this|the)\s+(?:page|screen|window|tab|document|file|folder)\b"
+    r"|\b(?:on|in)\s+(?:this|the)\s+(?:app|finder|xcode|mail|notes|terminal)\b"
+    r"|^(?:my\s+(?:files?|folders?|emails?|notes?|projects?|desktop|downloads|documents)|the\s+(?:file|folder|document|email|codebase|repo|project))\b"
+    r"|\b(?:and|then)\s+(?:open|click|double|right|type|press|send|delete|remove|close|quit|buy|pay|select|copy|paste|find|save|download)\b)",
+    re.I,
+)
 _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
@@ -173,6 +213,130 @@ class Intent:
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
     pages: float = 0.0  # scroll: signed pages (down > 0); plan() turns it into pixels of the frame
+    targets: tuple[str, ...] = ()  # compound open workflows: ordered open targets
+
+
+def _resolve_app_target(name: str, platform: str | None) -> str:
+    if resolve_platform(platform) == "macos":
+        key = " ".join(name.lower().split())
+        if mapped := _MAC_APP_ALIASES.get(key):
+            return mapped
+    return name
+
+
+def _is_compound_browser(name: str) -> bool:
+    key = " ".join(name.strip().lower().split())
+    return is_browser(name) or key in {"chrome", "chrome canary", "edge", "brave"}
+
+
+def _previous_opened_youtube(history: Sequence[tuple[str, str, bool]]) -> bool:
+    """True when the immediately preceding session task clearly opened YouTube."""
+    if not history:
+        return False
+    prev_req, prev_res, _ = history[-1]
+    res_low = str(prev_res).strip().lower()
+    if (
+        res_low.startswith("not finished (")
+        or res_low.startswith("not finished")
+        or "failed" in res_low
+        or "error:" in res_low
+    ):
+        return False
+    if "youtube.com" in res_low:
+        return True
+    if re.search(r"\b(?:open|opened|go to|went to|visit|visited|load|loaded|on)\s+youtube\b", prev_res, re.I):
+        return True
+    req_s = str(prev_req)
+    return bool(
+        re.search(r"\byoutube\b", req_s, re.I)
+        and "?" not in req_s
+        and not re.search(r"\b(?:ask|asked|close|closed|quit|exit|instead|not)\b", f"{req_s} {prev_res}", re.I)
+    )
+
+
+def _safe_search_intent(query: str, *, engine: str) -> str | None:
+    if _DESK_SEARCH_GUARD.search(query):
+        return None
+    return search_url(query, engine=engine, max_chars=MAX_LINK_CHARS)
+
+
+def _clean_single_open_name(raw_name: str, *, allow_site: bool, platform: str | None) -> str | None:
+    explicit_app = bool(re.search(r"(?:\s(?:app|application)$|\.app$)", raw_name.strip(), re.I))
+    name = re.sub(r"^(the|my)\s+", "", raw_name.strip(), flags=re.I).strip()
+    name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
+    name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
+    if (
+        not name
+        or len(name) > MAX_OPEN_CHARS
+        or len(name.split()) > 4
+        or not _OPEN_NAME.match(name)
+        or _ARTICLE.match(name)
+        or _TASKY.search(name)
+        or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
+    ):
+        return None
+    if allow_site and not explicit_app:
+        if site_url := KNOWN_SITES.get(" ".join(name.lower().split())):
+            return site_url
+    return _resolve_app_target(name, platform)
+
+
+def _match_browser_search_or_open(
+    s: str, *, platform: str | None, history: Sequence[tuple[str, str, bool]]
+) -> Intent | None:
+    # Collapse repeated whitespace before pattern matching so padded inputs stay O(n).
+    norm = " ".join(s.split())
+    if m := _TENGLISH_OPEN.match(norm):
+        if target := _clean_single_open_name(m.group(1), allow_site=True, platform=platform):
+            return Intent("open", text=target)
+        return None
+    if m := _OPEN_AND_SEARCH_SITE.match(norm):
+        if url := _safe_search_intent(m.group(2), engine=m.group(1)):
+            return Intent("open", text=url)
+        return None
+    if m := _SEARCH_ON_SITE.match(norm):
+        query = m.group(1) or m.group(4) or m.group(6) or ""
+        engine = m.group(2) or m.group(3) or m.group(5) or "google"
+        if url := _safe_search_intent(query, engine=engine):
+            return Intent("open", text=url)
+        return None
+    if m := _COMPOUND_OPEN.match(norm):
+        app_raw, tail = m.group(1).strip(), m.group(2).strip()
+        if not _is_compound_browser(app_raw):
+            return None
+        app_name = _resolve_app_target(app_raw, platform)
+        if site_m := _TAIL_OPEN_SITE.match(tail):
+            token = (site_m.group(1) or site_m.group(2) or "").strip()
+            site_url = KNOWN_SITES.get(token.lower())
+            if site_url is None:
+                candidate = instant_link(token)
+                if candidate and link_error(candidate) is None:
+                    site_url = candidate
+            if site_url:
+                return Intent("open", text=site_url, targets=(app_name, site_url))
+            return None
+        if ss_m := _TAIL_SITE_SEARCH.match(tail):
+            query = ss_m.group(1) or ss_m.group(4) or ss_m.group(6) or ""
+            engine = ss_m.group(2) or ss_m.group(3) or ss_m.group(5) or "google"
+            if url := _safe_search_intent(query, engine=engine):
+                return Intent("open", text=url, targets=(app_name, url))
+            return None
+        if web_m := _SEARCH_WEB.match(tail):
+            query = (web_m.group(1) or web_m.group(2) or "").strip()
+            # Keep open-ended "open <browser> and search for <arbitrary>" on the planner path,
+            # while routing explicit known-site targets (e.g. "open Chrome and search YouTube").
+            if query.lower() in KNOWN_SITES and (url := _safe_search_intent(query, engine="google")):
+                return Intent("open", text=url, targets=(app_name, url))
+        return None
+    if m := _SEARCH_WEB.match(norm):
+        query = (m.group(1) or m.group(2) or "").strip()
+        if not query:
+            return None
+        engine = "youtube" if _previous_opened_youtube(history) else "google"
+        if url := _safe_search_intent(query, engine=engine):
+            return Intent("open", text=url)
+        return None
+    return None
 
 
 def _quoted(s: str) -> str | None:
@@ -191,6 +355,7 @@ def match(
     now: float | None = None,
     platform: str | None = None,
     app: str | None = None,
+    history: Sequence[tuple[str, str, bool]] = (),
 ) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -252,20 +417,14 @@ def match(
         return Intent("type", text=body)
 
     if verb == "open" and rest:
-        name = re.sub(r"^(the|my)\s+", "", rest, flags=re.I).strip()
-        name = re.sub(r"\s(app|application)$", "", name, flags=re.I).strip()
-        name = re.sub(r"\sfolder$", "", name, flags=re.I).strip()
-        if (
-            not name
-            or len(name) > MAX_OPEN_CHARS
-            or len(name.split()) > 4
-            or not _OPEN_NAME.match(name)
-            or _ARTICLE.match(name)
-            or _TASKY.search(name)
-            or name.lower() in {"tab", "window", "it", "this", "that", "up", "a new tab", "new tab"}
-        ):
-            return None
-        return Intent("open", text=name)
+        if matched := _match_browser_search_or_open(s, platform=platform, history=history):
+            return matched
+        if name := _clean_single_open_name(rest, allow_site=True, platform=platform):
+            return Intent("open", text=name)
+        return None
+
+    if matched := _match_browser_search_or_open(s, platform=platform, history=history):
+        return matched
 
     m = _SCROLL.match(low)
     if m:
@@ -374,11 +533,15 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "type":
         return ["type " + quote(intent.text)]
     if k == "open":
-        if error := link_error(intent.text):
-            raise InstantError(error)
-        if len(intent.text) > MAX_LINK_CHARS:
-            raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
-        return ["open " + quote(intent.text)]
+        items = intent.targets or (intent.text,)
+        lines = []
+        for item in items:
+            if error := link_error(item):
+                raise InstantError(error)
+            if len(item) > MAX_LINK_CHARS:
+                raise InstantError(f"open address exceeds {MAX_LINK_CHARS} characters")
+            lines.append("open " + quote(item))
+        return lines
     if k == "click":
         if pointer is None:
             raise InstantError(

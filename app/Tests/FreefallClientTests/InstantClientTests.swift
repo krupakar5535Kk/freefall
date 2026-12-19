@@ -241,4 +241,140 @@ import Testing
         let key = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)!
         #expect(UserInputTap.observe(.keyDown, key, time: 1)?.x == nil)
     }
+
+    @Test func searchUrlsGeneratedByInstantRouteExecuteSafelyByMode() {
+        let opens = Opens()
+        let lines = [
+            "open \"Google Chrome\"",
+            "open \"https://www.youtube.com\"",
+            "open \"https://www.google.com/search?q=what+is+Java\"",
+            "open \"https://www.youtube.com/results?search_query=what+is+Java\"",
+        ]
+        for line in lines {
+            #expect(CommandParser.parse(line, width: 1280, height: 800)?.command != nil, "\(line)")
+        }
+        let guide = executor(.guide, opens: opens)
+        for line in lines {
+            let cmd = CommandParser.parse(line)!.command!
+            let out = guide.execute(cmd, mapping: nil)
+            #expect(!out.ok && out.error == Executor.guideRefusal)
+        }
+        let dry = executor(.dryRun, opens: opens)
+        for line in lines.dropFirst() {
+            let cmd = CommandParser.parse(line)!.command!
+            let out = dry.execute(cmd, mapping: nil)
+            #expect(out.ok && out.via == "dry-run")
+        }
+        #expect(opens.calls.isEmpty)
+    }
+
+    @Test func linksRouteToLastOpenedKnownBrowserAndRetryTransientErrors() {
+        let opens = Opens()
+        let e = Executor(mode: .background, targetApp: nil)
+        e.resolveOpen = { raw in
+            let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch low {
+            case "chrome", "google chrome": return .app(path: "/Applications/Google Chrome.app")
+            case "firefox": return .app(path: "/Applications/Firefox.app")
+            case "notes": return .app(path: "/Applications/Notes.app")
+            case "safari": return .app(path: "/Applications/Safari.app")
+            default: return nil
+            }
+        }
+        var nextOpenError: String?
+        e.performOpen = { target, activate in
+            opens.calls.append((target, activate))
+            defer { nextOpenError = nil }
+            return nextOpenError
+        }
+
+        // Before any browser opens, whole-screen HTTPS links keep browser: nil (system default).
+        #expect(e.execute(.open(target: "https://www.google.com"), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: URL(string: "https://www.google.com")!, browser: nil))
+        #expect(opens.calls.last?.1 == false)
+
+        // Opening Chrome updates lastOpenedBrowserURL; subsequent links target Chrome.
+        #expect(e.execute(.open(target: "chrome"), mapping: nil).ok)
+        #expect(e.lastOpenedBrowserURL == URL(fileURLWithPath: "/Applications/Google Chrome.app"))
+        #expect(e.execute(.open(target: "https://www.youtube.com/results?search_query=java"), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(
+            url: URL(string: "https://www.youtube.com/results?search_query=java")!,
+            browser: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        ))
+        #expect(opens.calls.last?.1 == false)
+
+        // Opening a non-browser app leaves the active browser preference untouched.
+        #expect(e.execute(.open(target: "notes"), mapping: nil).ok)
+        #expect(e.lastOpenedBrowserURL == URL(fileURLWithPath: "/Applications/Google Chrome.app"))
+        #expect(e.execute(.open(target: "https://mail.google.com"), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(
+            url: URL(string: "https://mail.google.com")!,
+            browser: URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        ))
+
+        // mailto: never routes to a web browser even after opening Chrome.
+        #expect(e.execute(.open(target: "mailto:help@example.com"), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(url: URL(string: "mailto:help@example.com")!, browser: nil))
+
+        // Failed browser launch does not overwrite the remembered browser; succeeding on another switches.
+        nextOpenError = "open_failed"
+        #expect(!e.execute(.open(target: "safari"), mapping: nil).ok)
+        #expect(e.lastOpenedBrowserURL == URL(fileURLWithPath: "/Applications/Google Chrome.app"))
+        #expect(e.execute(.open(target: "firefox"), mapping: nil).ok)
+        #expect(e.lastOpenedBrowserURL == URL(fileURLWithPath: "/Applications/Firefox.app"))
+        #expect(e.execute(.open(target: "https://example.org"), mapping: nil).ok)
+        #expect(opens.calls.last?.0 == .link(
+            url: URL(string: "https://example.org")!,
+            browser: URL(fileURLWithPath: "/Applications/Firefox.app")
+        ))
+
+        // Guide refuses and dry-run never updates lastOpenedBrowserURL.
+        let guide = Executor(mode: .guide, targetApp: nil)
+        guide.resolveOpen = e.resolveOpen
+        guide.performOpen = e.performOpen
+        #expect(!guide.execute(.open(target: "chrome"), mapping: nil).ok)
+        #expect(guide.lastOpenedBrowserURL == nil)
+
+        let dry = Executor(mode: .dryRun, targetApp: nil)
+        dry.resolveOpen = e.resolveOpen
+        dry.performOpen = e.performOpen
+        #expect(dry.execute(.open(target: "chrome"), mapping: nil).ok)
+        #expect(dry.lastOpenedBrowserURL == nil)
+
+        // Transient -50 link error retries once and succeeds; non-transient/timeout/repeated errors do not hang.
+        var attempts = 0
+        var slept: [TimeInterval] = []
+        let okAfterRetry = Executor.performLinkOpenWithRetry(retryDelay: 0.4, sleep: { slept.append($0) }) {
+            attempts += 1
+            if attempts == 1 {
+                return (timedOut: false, error: NSError(domain: NSOSStatusErrorDomain, code: -50))
+            }
+            return (timedOut: false, error: nil)
+        }
+        #expect(okAfterRetry == nil && attempts == 2 && slept == [0.4])
+
+        attempts = 0
+        slept = []
+        let nonTransient = Executor.performLinkOpenWithRetry(retryDelay: 0.4, sleep: { slept.append($0) }) {
+            attempts += 1
+            return (timedOut: false, error: NSError(domain: NSPOSIXErrorDomain, code: 2))
+        }
+        #expect(nonTransient == "open_failed" && attempts == 1 && slept.isEmpty)
+
+        attempts = 0
+        slept = []
+        let timedOut = Executor.performLinkOpenWithRetry(retryDelay: 0.4, sleep: { slept.append($0) }) {
+            attempts += 1
+            return (timedOut: true, error: nil)
+        }
+        #expect(timedOut == "open_timeout" && attempts == 1 && slept.isEmpty)
+
+        attempts = 0
+        slept = []
+        let failsTwice = Executor.performLinkOpenWithRetry(retryDelay: 0.4, sleep: { slept.append($0) }) {
+            attempts += 1
+            return (timedOut: false, error: NSError(domain: NSOSStatusErrorDomain, code: -50))
+        }
+        #expect(failsTwice == "open_failed" && attempts == 2 && slept == [0.4])
+    }
 }

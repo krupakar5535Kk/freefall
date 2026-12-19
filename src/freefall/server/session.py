@@ -296,6 +296,7 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.history_enabled = False
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -384,6 +385,7 @@ class Session:
             self.display = data["displays"][0]["id"]
         self.displays = {d["id"]: d for d in displays if isinstance(d, dict) and type(d.get("id")) is int}
         self.capabilities = {c for c in data.get("capabilities", []) if isinstance(c, str)}
+        self.history_enabled = "memory" in self.capabilities
         target = data.get("target_app")
         if target is not None and not (isinstance(target, str) and len(target) <= 256 and target.isprintable()):
             raise ValueError("invalid target_app")
@@ -691,7 +693,10 @@ class Session:
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
                 self.memory = text.strip()
-                if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
+                if self.memory:
+                    self.history_enabled = True
+                else:  # Memory turned off or cleared: forget the earlier tasks too
+                    self.history_enabled = False
                     self._history.clear()
             case "answer.insert":
                 await self.insert_answer(d.get("text"))
@@ -878,14 +883,14 @@ class Session:
         none with Memory off, none from another mode, none older than
         HISTORY_TTL_S. Whatever no longer counts is dropped for good."""
         now = self.clock.now()
-        if not self.memory:
+        if not self.history_enabled:
             self._history.clear()
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
     def remember(self, t, outcome):
         """Keep a finished acting task for follow-ups, only while Memory is on."""
-        if not self.memory:
+        if not self.history_enabled:
             self._history.clear()
             return
         _ = self.history  # expire first
@@ -933,7 +938,12 @@ class Session:
             front = self.state.get("frontmost_app")
             app = self.target_app or (front if isinstance(front, str) else None)
             intent = instant.match(
-                text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app
+                text,
+                last_scroll=self.last_scroll,
+                now=self.clock.now(),
+                platform=self.platform,
+                app=app,
+                history=self.history,
             )
             if intent is not None:
                 return self.start_instant(text, intent, mode, decider, user=user)
@@ -1099,10 +1109,11 @@ class Session:
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame))
                 b = self.brain(decider=decider, model=NoModel())
                 await self.publish_tasks()
-                await b.raw(lines)
+                await b.raw(lines, stop_on_error=True)
             failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+            stopped = b.killswitch.stopped or b.interrupted.is_set() or any(m.extra.get("skipped") for m in b.timings)
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
-            if failed or len(b.timings) < len(lines):
+            if failed or stopped or len(b.timings) < len(lines):
                 self.stopped.add(t.id)
                 why = (
                     failed[0].extra.get("error")
@@ -1119,6 +1130,11 @@ class Session:
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
             else:
                 status = "done"
+            if not b.cfg.guide:
+                outcome = "; ".join(b.confirmed) or status
+                if status != "done":
+                    outcome = f"not finished ({status}); {outcome}" if outcome != status else f"not finished ({status})"
+                self.remember(t, outcome)
         except instant.InstantError as exc:
             self.stopped.add(t.id)
             self.tasks.note(str(exc), t.id)

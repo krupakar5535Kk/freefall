@@ -58,6 +58,8 @@ public struct SessionConfig {
     /// on by default). Full-screen capture only: Private mode frames never
     /// hold the drawing layer.
     public var drawingsVisible = true
+    /// User opted into Memory (saved notes and short-term in-session follow-up history).
+    public var memoryEnabled = false
     public init() {}
 }
 
@@ -229,6 +231,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = Freefall.capabilities
+        if config.memoryEnabled { c.append("memory") }
         if overlay != nil {
             c.append("draw")
             if config.drawingsVisible && config.captureMode == .screen && !config.isPrivate { c.append("draw.visible") }

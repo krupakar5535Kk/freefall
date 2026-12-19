@@ -531,7 +531,7 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    async def raw(self, lines, *, stop_on_error: bool = False):
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")
@@ -542,10 +542,19 @@ class SessionBrain(Brain):
         self.task = "Direct commands"
         try:
             for i, cmd in enumerate(commands, 1):
+                if self.killswitch.stopped or self.interrupted.is_set():
+                    break
                 t = self.clock.now()
+                before = len(self.timings)
                 await self._dispatch(cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame)
+                if self.killswitch.stopped or self.interrupted.is_set() or len(self.timings) == before:
+                    break
                 last = self.timings[-1].extra
-                if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
+                if (
+                    last.get("skipped")
+                    or (last.get("verdict") == "deny" and (stop_on_error or not last.get("soft")))
+                    or (stop_on_error and last.get("error"))
+                ):
                     break
         finally:
             # MCP act, Live act and Insert end here, and the caller then goes
